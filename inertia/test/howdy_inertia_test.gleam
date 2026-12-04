@@ -982,6 +982,12 @@ pub fn live_socket_authorizes_private_channels_test() {
   subscribe(socket, "orders.1", "presence")
   assert ws_recv(socket)
     == Ok("{\"type\":\"rejected\",\"channel\":\"presence:orders.1\"}")
+
+  // Encrypted channels are not served, even ones `authorize` allows; the
+  // page is told so rather than left waiting.
+  subscribe(socket, "orders.1", "encrypted-private")
+  assert ws_recv(socket)
+    == Ok("{\"type\":\"rejected\",\"channel\":\"encrypted-private:orders.1\"}")
 }
 
 pub fn broadcast_to_others_test() {

@@ -276,6 +276,13 @@ needs `authorize` to agree. It runs with the request that opened the
 socket, so it sees that request's cookies and guard. Broadcasts reach
 sockets on every connected node.
 
+There are no encrypted channels, Laravel's `encrypted-private`. They hide
+events from a broadcaster such as Pusher that relays them between the app
+and the browser. Here the app serves the socket itself, so there is no
+relay to hide them from, and TLS protects them on the way. A private
+channel is the one to use; a page that asks for an encrypted channel is
+refused, and the browser's console says so.
+
 In the browser, pass the transport from the `@howdy/inertia` npm package
 to Inertia. `init` sets this up:
 
@@ -684,7 +691,3 @@ pub fn rejects_a_blank_name_test() {
 `inertia_testing.flash(page)` lists the page's flash messages. `follow`
 carries only the cookies the response set, so add a session cookie of the
 original request again with `testing.cookie`.
-
-## What is not supported yet
-
-Encrypted channels for live props are not supported yet.

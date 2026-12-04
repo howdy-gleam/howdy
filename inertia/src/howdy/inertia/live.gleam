@@ -252,6 +252,9 @@ pub fn members(channel: Channel) -> List(Json) {
 type Command {
   Subscribe(Channel)
   Unsubscribe(Channel)
+  /// A subscribe to a kind of channel the socket does not serve, such as
+  /// `encrypted-private`, named as the client names it.
+  Unsupported(key: String)
   Unknown
 }
 
@@ -267,11 +270,14 @@ fn command_decoder() -> decode.Decoder(Command) {
     "public" -> Ok(Channel(name:, kind: Public))
     "private" -> Ok(Channel(name:, kind: Private))
     "presence" -> Ok(Channel(name:, kind: PresenceChannel))
-    // Encrypted channels are not supported.
+    // Encrypted channels hide events from a relay between the app and the
+    // browser. Here the app is the socket server, so there is none, and
+    // TLS already protects events on the way: use a private channel.
     _ -> Error(Nil)
   }
   decode.success(case action, channel {
     "subscribe", Ok(channel) -> Subscribe(channel)
+    "subscribe", Error(Nil) -> Unsupported(kind <> ":" <> name)
     "unsubscribe", Ok(channel) -> Unsubscribe(channel)
     _, _ -> Unknown
   })
@@ -352,6 +358,10 @@ fn serve(
     websocket.continue(case command {
       Subscribe(channel) -> subscribe(socket, state, channel, member, authorize)
       Unsubscribe(channel) -> unsubscribe(socket, state, channel, member)
+      Unsupported(key) -> {
+        reject(socket, key)
+        state
+      }
       Unknown -> state
     })
   })
@@ -400,14 +410,7 @@ fn subscribe(
   }
   case allowed, channel.kind, member {
     False, _, _ -> {
-      let _ =
-        websocket.send_json(
-          socket,
-          json.object([
-            #("type", json.string("rejected")),
-            #("channel", json.string(key(channel))),
-          ]),
-        )
+      reject(socket, key(channel))
       state
     }
     True, PresenceChannel, Some(member) ->
@@ -436,6 +439,20 @@ fn subscribe(
       state
     }
   }
+}
+
+/// Tell the client it may not listen on a channel, which Inertia warns of
+/// in the browser's console.
+fn reject(socket: Socket(Changed), key: String) -> Nil {
+  let _ =
+    websocket.send_json(
+      socket,
+      json.object([
+        #("type", json.string("rejected")),
+        #("channel", json.string(key)),
+      ]),
+    )
+  Nil
 }
 
 fn unsubscribe(
