@@ -84,18 +84,24 @@ pub type Page {
 /// or the JSON an Inertia visit gets.
 ///
 /// Panics, failing the test, when the response is not an Inertia page,
-/// such as a redirect or an error, and says what it is instead.
+/// such as a redirect or an error, and says what it is instead. A page
+/// sent with an error status, such as an `inertia.error_page`, is read
+/// like any other; check `res.status` for the status.
 pub fn page(res: Response(Content)) -> Page {
   let text = case res.status {
-    200 -> testing.text(res)
-    status -> fail("got " <> describe(res, status))
+    status if status >= 300 && status < 400 || status == 409 ->
+      fail("got " <> describe(res, status))
+    _ -> testing.text(res)
   }
   let object = case response.get_header(res, "x-inertia") {
     Ok("true") -> text
     _ ->
-      case page_script(text) {
-        Ok(object) -> object
-        Error(Nil) -> fail("the response is not an Inertia page:\n" <> text)
+      case page_script(text), res.status {
+        Ok(object), _ -> object
+        Error(Nil), 200 ->
+          fail("the response is not an Inertia page:\n" <> text)
+        Error(Nil), status ->
+          fail("got " <> describe(res, status) <> ":\n" <> text)
       }
   }
   case json.parse(object, page_decoder()) {

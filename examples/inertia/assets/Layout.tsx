@@ -10,7 +10,8 @@ export default function Layout({ title, children }: { title: string; children: R
     <>
       <nav>
         <strong>{app}</strong> <Link href="/">Home</Link> <Link href="/feed">Feed</Link>{' '}
-        <Link href="/orders/1">Order</Link> <Link href="/contacts">Contacts</Link>
+        <Link href="/orders/1">Order</Link> <Link href="/contacts">Contacts</Link>{' '}
+        <Link href="/nowhere">Broken link</Link>
       </nav>
       {flash?.messages?.map((m, i) => (
         <p key={i} className={`flash ${m.level}`} role="status">

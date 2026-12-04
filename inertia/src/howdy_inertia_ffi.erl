@@ -1,6 +1,6 @@
 -module(howdy_inertia_ffi).
 -export([put_state/1, get_state/0, restore_state/1, cached/1, cache/2, md5_hex/1,
-         random_id/0, now_ms/0]).
+         random_id/0, now_ms/0, mark_page/0, take_page_mark/0]).
 
 -define(STATE, howdy_inertia_state).
 
@@ -48,3 +48,12 @@ random_id() ->
 
 now_ms() ->
     erlang:system_time(millisecond).
+
+%% Whether the handler answered with an Inertia page, so the middleware
+%% leaves an error status it chose alone.
+mark_page() ->
+    erlang:put(howdy_inertia_page, true),
+    nil.
+
+take_page_mark() ->
+    erlang:erase(howdy_inertia_page) =:= true.

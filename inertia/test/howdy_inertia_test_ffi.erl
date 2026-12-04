@@ -1,5 +1,5 @@
 -module(howdy_inertia_test_ffi).
--export([ws_open/2, ws_send/2, ws_recv/1, ws_close/1]).
+-export([ws_open/2, ws_send/2, ws_recv/1, ws_close/1, crashes/1]).
 
 %% A bare WebSocket client for testing the live socket: no library reacting
 %% to frames, so a test sees exactly what the server sent.
@@ -65,3 +65,11 @@ ws_recv(S) ->
 ws_close(S) ->
     gen_tcp:close(S),
     nil.
+
+%% Whether running `Fun` crashes, for checking what must panic.
+crashes(Fun) ->
+    try Fun() of
+        _ -> false
+    catch
+        _:_ -> true
+    end.

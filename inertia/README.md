@@ -40,19 +40,20 @@ controller.get("/users/:id", fn(ctx) {
 })
 ```
 
-Deferred, optional, always and merge props, the equivalents of Laravel's
-`Inertia::defer` and friends, go on a page builder:
+Deferred, optional and always props, the equivalents of Laravel's
+`Inertia::defer` and friends, go on a page builder. Modifiers named by
+the prop's key then say how the browser combines it: `merge`, `prepend`,
+`deep_merge` and `match_on`, `once`, infinite `scroll`, and `live` over a
+howdy WebSocket.
 
 ```gleam
 inertia.page("Dashboard")
 |> inertia.prop("projects", projects_json)
-|> inertia.defer("stats", fn() { stats_json(load_stats(db)) })
+|> inertia.defer("activity", fn() { activity_json(load_activity(db)) })
+|> inertia.merge("activity")
+|> inertia.match_on("activity", "id")
 |> inertia.respond(ctx)
 ```
-
-Once props (`once`, `share_once`), infinite scroll (`scroll`) and live
-props over a howdy WebSocket (`live`, with `howdy/inertia/live`) work the
-same way.
 
 ## Forms
 
@@ -71,6 +72,10 @@ which `useForm` shows, and the flash messages as Inertia flash data. The
 same handler validates fields as they are filled in, for
 `useForm('post', '/users', ...)` and `form.validate('email')`, the way
 Laravel's Precognition does.
+
+`inertia.error_page("Error")` shows a page component of the app's own when
+a visit fails with a `404`, a `500` or another error, in place of the
+response in a modal.
 
 The middleware handles the rest of the protocol: asset version checks,
 `303` redirects after `PUT`, `PATCH` and `DELETE`, and `Vary: X-Inertia`.

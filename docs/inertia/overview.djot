@@ -91,6 +91,8 @@ inertia.page("Dashboard")
 |> inertia.respond(ctx)
 ```
 
+How a prop is added says when it is sent:
+
 | Function | Laravel | Sent |
 | --- | --- | --- |
 | `prop` | a value | always on a full visit; on partial reloads when asked for |
@@ -98,9 +100,32 @@ inertia.page("Dashboard")
 | `optional` | `Inertia::optional` | only when a partial reload asks for it |
 | `defer`, `defer_in` | `Inertia::defer` | straight after the page loads, in a request of its own |
 | `always` | `Inertia::always` | with every response, whatever was asked for |
-| `merge`, `prepend`, `deep_merge` | `Inertia::merge` and friends | added to what the page has on a partial reload, for "load more" lists |
-| `once`, `once_for` | `Inertia::once` | until the browser has it; later visits leave it out |
-| `scroll` | `Inertia::scroll` | a page of results for `InfiniteScroll`; see below |
+
+Then a modifier, naming the prop by its key, can say how the browser
+combines it with what it has, Laravel's `->merge()` and friends:
+
+| Modifier | Laravel | The browser |
+| --- | --- | --- |
+| `merge`, `prepend` | `->merge()`, `->prepend()` | adds a partial reload's items after, or before, the list it has |
+| `deep_merge` | `->deepMerge()` | merges a partial reload's object into the one it has |
+| `match_on` | `->matchOn()` | replaces a merged item with the same id instead of adding it again |
+| `once`, `once_for` | `Inertia::once` | keeps the prop; later visits leave it out |
+| `scroll` | `Inertia::scroll` | shows it as a page of results for `InfiniteScroll`; see below |
+| `live` | live props | reloads it when the server says it changed; see below |
+
+Modifiers work with any of the functions above, so a deferred prop can
+merge by id:
+
+```gleam
+inertia.page("Users/Index")
+|> inertia.defer("users", fn() { users_json(load_users(db)) })
+|> inertia.merge("users")
+|> inertia.match_on("users", "id")
+|> inertia.respond(ctx)
+```
+
+A modifier comes after the prop it names, and panics, naming the key,
+when the page has no such prop.
 
 Partial reloads, such as `router.reload({ only: ["users"] })`, only run the
 `computed`, `optional` and deferred functions for the props they ask for.
@@ -131,12 +156,14 @@ the same prop neither work them out nor send them again.
 
 ```gleam
 inertia.page("Billing")
-|> inertia.once("plans", fn() { plans_json(load_plans(db)) })
+|> inertia.computed("plans", fn() { plans_json(load_plans(db)) })
+|> inertia.once("plans")
 |> inertia.respond(ctx)
 ```
 
-`once_for(page, "rates", seconds: 3600, value: ...)` makes the browser ask
-again after an hour. For a prop every page shares, use `share_once` in the
+`once_for(page, "rates", seconds: 3600)` makes the browser ask again after
+an hour. A deferred once prop loads after the first page that has it, and
+is neither sent nor deferred on later visits. For a prop every page shares, use `share_once` in the
 configuration:
 
 ```gleam
@@ -158,11 +185,9 @@ controller.get("/users", fn(ctx) {
   use page <- query.int_or(ctx, "page", default: 1)
   let #(users, last_page) = users.page(db, page, per_page: 20)
   inertia.page("Users/Index")
-  |> inertia.scroll(
-    "users",
-    json.array(users, user_json),
-    inertia.page_numbers(current: page, last: last_page),
-  )
+  |> inertia.prop("users", json.array(users, user_json))
+  |> inertia.scroll("users", inertia.page_numbers(current: page, last: last_page))
+  |> inertia.match_on("users", "id")
   |> inertia.respond(ctx)
 })
 ```
@@ -182,6 +207,9 @@ export default function Index({ users }) {
 
 The prop arrives as `{ data: [...] }`. Pages loaded while scrolling up go
 before the others, and pages loaded while scrolling down go after them.
+`match_on` replaces a row that comes again, because rows moved between
+pages, instead of showing it twice. Add the prop with `defer` to load the
+first page after the page itself.
 For keyset pagination use `inertia.cursors(current:, previous:, next:)`
 with the cursors as strings. Give each scroll prop on a page its own query
 parameter with `inertia.page_name`, as in
@@ -336,6 +364,40 @@ decode loosely and leave the checks to the validator.
 - `inertia.location(ctx, url)` makes a full page load. Use it for other
   sites, such as a payment page, and for pages of the app that aren't
   Inertia pages.
+
+## Error pages
+
+When a visit fails, Inertia shows the response it got in a modal over the
+page, which suits development but not a real app. Name a page component
+to show instead:
+
+```gleam
+let pages =
+  inertia.new(inertia.React, entry: "assets/app.tsx")
+  |> inertia.error_page("Error")
+
+howdy.new()
+|> howdy.middleware(inertia.middleware(pages))
+|> howdy.controller(app_pages())
+|> howdy.not_found(fn(ctx) { controller.status(ctx, 404) })
+```
+
+A `403`, `404`, `429`, `500` or `503` then shows `Pages/Error` with the
+status as its `status` prop, and the response keeps its status code:
+
+```tsx
+// assets/Pages/Error.tsx
+export default function Error({ status }: { status: number }) {
+  return <h1>{status === 404 ? 'Page not found' : 'Something went wrong'}</h1>
+}
+```
+
+A handler that crashes gets the page too, and the crash is logged as
+`middleware.rescue` logs it. `howdy.not_found` brings paths that no route
+matches through the middleware, which they otherwise skip. Requests for
+JSON keep the error as it was, and a handler that sends an Inertia page of
+its own with an error status, such as
+`inertia.render(...) |> controller.with_status(404)`, keeps that page.
 
 ## The frontend
 
@@ -554,6 +616,6 @@ original request again with `testing.cookie`.
 
 ## What is not supported yet
 
-Presence and encrypted channels for live props are not supported yet,
-and neither are deferred and optional once or scroll props. A partial reload that asks for a nested prop such as
-`auth.user` gets the whole of `auth`.
+Presence and encrypted channels for live props are not supported yet. A
+partial reload that asks for a nested prop such as `auth.user` gets the
+whole of `auth`.

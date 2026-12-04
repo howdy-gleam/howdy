@@ -130,6 +130,21 @@ await run(
       equal(await page.evaluate('window.marker'), 1, 'still without reloading');
     },
 
+    async 'a broken link shows the error page'(page) {
+      await page.goto('/')
+      await page.evaluate('window.marker = 1')
+      await page.click('a[href="/nowhere"]')
+      await page.until(`location.pathname === '/nowhere' && ${text('h1')} === 'Page not found'`)
+      equal(await page.evaluate(text('#status')), 'Error 404', 'status')
+      equal(await page.evaluate('window.marker'), 1, 'shown in place, not in a modal or a new document')
+      equal(await page.evaluate(`document.querySelector('iframe, dialog')`), null, 'no modal')
+
+      // Loading it directly shows the same page, rendered on the server.
+      const res = await fetch(`${BASE}/nowhere`, { headers: { accept: 'text/html' } })
+      equal(res.status, 404, 'status code')
+      ok((await res.text()).includes('Page not found'), 'server-rendered error page')
+    },
+
     async 'new assets reload the page on the next visit'(page) {
       const manifest = readFileSync(MANIFEST, 'utf8');
       try {

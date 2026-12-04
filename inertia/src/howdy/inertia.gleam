@@ -48,6 +48,7 @@ import howdy/flash.{type Flash}
 import howdy/inertia/internal/ssr
 import howdy/inertia/internal/vite
 import howdy/inertia/live
+import howdy/middleware
 import howdy/problem
 import howdy/validate.{type FieldError}
 import logging
@@ -87,6 +88,7 @@ pub opaque type Inertia {
     encrypt_history: Bool,
     version: Option(String),
     ssr: Option(String),
+    error_page: Option(String),
   )
 }
 
@@ -115,6 +117,7 @@ pub fn new(framework: Framework, entry entry: String) -> Inertia {
     encrypt_history: False,
     version: None,
     ssr: None,
+    error_page: None,
   )
 }
 
@@ -214,6 +217,33 @@ pub fn encrypt_history(config: Inertia) -> Inertia {
 /// manifest. When it changes, open pages reload in full on their next visit.
 pub fn version(config: Inertia, version: String) -> Inertia {
   Inertia(..config, version: Some(version))
+}
+
+/// Show `component` instead of the error when a page visit fails, as
+/// Laravel apps do in their exception handler. Without it, Inertia shows a
+/// failed visit's raw response in a modal over the page.
+///
+/// ```gleam
+/// let pages =
+///   inertia.new(inertia.React, entry: "assets/app.tsx")
+///   |> inertia.error_page("Error")
+///
+/// howdy.new()
+/// |> howdy.middleware(inertia.middleware(pages))
+/// |> howdy.controller(app_pages())
+/// // So that paths no route matches get the page too.
+/// |> howdy.not_found(fn(ctx) { controller.status(ctx, 404) })
+/// ```
+///
+/// A `403`, `404`, `429`, `500` or `503` becomes the page, with the status
+/// as its `status` prop and the response keeping its status code. That
+/// includes handlers that crash, which are logged as `middleware.rescue`
+/// logs them. It applies to Inertia visits and to pages the browser loads,
+/// never to requests for JSON, and a handler that answers with an Inertia
+/// page of its own, such as one sent with `controller.with_status(404)`,
+/// keeps it.
+pub fn error_page(config: Inertia, component: String) -> Inertia {
+  Inertia(..config, error_page: Some(component))
 }
 
 /// Render pages to HTML on the server before sending them, so the first
@@ -328,7 +358,17 @@ pub fn middleware(config: Inertia) -> Middleware {
             #(prop.0, fn() { prop.1(ctx) })
           })
         let previous = put_state(State(config:, share:, share_once:))
-        let res = next(ctx)
+        let res = case config.error_page {
+          None -> next(ctx)
+          Some(component) -> {
+            let _ = take_page_mark()
+            let res = middleware.rescue(ctx, next)
+            case take_page_mark() || !shows_error_page(req, res.status) {
+              True -> res
+              False -> error_response(ctx, component, res)
+            }
+          }
+        }
         restore_state(previous)
         case inertia {
           True -> adjust_redirect(req, res)
@@ -337,6 +377,36 @@ pub fn middleware(config: Inertia) -> Middleware {
       }
     }
     vary(res)
+  }
+}
+
+fn shows_error_page(req: Request(Body), status: Int) -> Bool {
+  let page_load = fn() {
+    { req.method == http.Get || req.method == http.Head }
+    && {
+      request.get_header(req, "accept")
+      |> result.map(string.contains(_, "text/html"))
+      |> result.unwrap(False)
+    }
+  }
+  list.contains([403, 404, 429, 500, 503], status)
+  && !precognitive(req)
+  && { is_inertia(req) || page_load() }
+}
+
+/// The error page in place of `res`, with its status and `retry-after`.
+fn error_response(
+  ctx: Context,
+  component: String,
+  res: Response(Content),
+) -> Response(Content) {
+  let page =
+    render(ctx, component, [#("status", json.int(res.status))])
+    |> response.set_header("cache-control", "no-store")
+  let page = response.Response(..page, status: res.status)
+  case response.get_header(res, "retry-after") {
+    Ok(after) -> response.set_header(page, "retry-after", after)
+    Error(Nil) -> page
   }
 }
 
@@ -406,6 +476,8 @@ type Prop {
     merge: Merge,
     once: Once,
     scroll: Option(Pagination),
+    /// Fields that identify an item when merging, such as `id`.
+    match_on: List(String),
   )
 }
 
@@ -416,7 +488,7 @@ type Once {
 }
 
 fn plain(key: String, value: fn() -> Json, load: Load, merge: Merge) -> Prop {
-  Prop(key:, value:, load:, merge:, once: NotOnce, scroll: None)
+  Prop(key:, value:, load:, merge:, once: NotOnce, scroll: None, match_on: [])
 }
 
 type Load {
@@ -525,42 +597,96 @@ pub fn always(page: Page, key: String, value: Json) -> Page {
   add(page, key, fn() { value }, Always, Replace)
 }
 
-/// A list prop that a partial reload appends to the one the page has,
-/// instead of replacing it: for "load more" and infinite scrolling.
-pub fn merge(page: Page, key: String, value: Json) -> Page {
-  add(page, key, fn() { value }, Eager, Append)
+// -- How props combine ---------------------------------------------------
+//
+// These change a prop the page already has, named by its key, so they work
+// with any of the functions above: a deferred prop can merge, an optional
+// one can be kept by the browser, and so on.
+
+/// Append what a partial reload sends for the list prop `key` to the list
+/// the page has, instead of replacing it: for "load more". Laravel's
+/// `->merge()`.
+///
+/// ```gleam
+/// inertia.page("Feed")
+/// |> inertia.defer("posts", fn() { posts_json(latest()) })
+/// |> inertia.merge("posts")
+/// ```
+pub fn merge(page: Page, key: String) -> Page {
+  modify(page, key, "merge", fn(prop) { Prop(..prop, merge: Append) })
 }
 
 /// Like `merge`, but the new items go before the ones the page has.
-pub fn prepend(page: Page, key: String, value: Json) -> Page {
-  add(page, key, fn() { value }, Eager, Prepend)
+pub fn prepend(page: Page, key: String) -> Page {
+  modify(page, key, "prepend", fn(prop) { Prop(..prop, merge: Prepend) })
 }
 
-/// An object prop that a partial reload merges into the one the page has,
-/// nested objects and lists included.
-pub fn deep_merge(page: Page, key: String, value: Json) -> Page {
-  add(page, key, fn() { value }, Eager, DeepMerge)
+/// Merge what a partial reload sends for the object prop `key` into the
+/// one the page has, nested objects and lists included.
+pub fn deep_merge(page: Page, key: String) -> Page {
+  modify(page, key, "deep_merge", fn(prop) { Prop(..prop, merge: DeepMerge) })
 }
 
-/// A prop the browser keeps once it has it: later visits to pages with the
-/// same prop neither work it out nor send it again, as Laravel's
-/// `Inertia::once`. A full page load, or a reload that asks for it by name,
-/// sends it afresh.
-pub fn once(page: Page, key: String, value: fn() -> Json) -> Page {
-  push(page, Prop(..plain(key, value, Eager, Replace), once: Once(None)))
+/// When merging the prop `key`, replace an item the page has with the new
+/// item that has the same `field`, such as `"id"`, instead of adding it
+/// again. Laravel's `->matchOn()`. For a `deep_merge` prop, `field` may
+/// be a path into it, such as `"comments.id"`. Give it again for more
+/// fields.
+///
+/// ```gleam
+/// |> inertia.prop("users", json.array(users, user_json))
+/// |> inertia.merge("users")
+/// |> inertia.match_on("users", "id")
+/// ```
+pub fn match_on(page: Page, key: String, field: String) -> Page {
+  modify(page, key, "match_on", fn(prop) {
+    Prop(..prop, match_on: list.append(prop.match_on, [field]))
+  })
 }
 
-/// Like `once`, but the browser asks for it again after `seconds`.
-pub fn once_for(
-  page: Page,
-  key: String,
-  seconds seconds: Int,
-  value value: fn() -> Json,
-) -> Page {
-  push(
-    page,
-    Prop(..plain(key, value, Eager, Replace), once: Once(Some(seconds))),
-  )
+/// Let the browser keep the prop `key` once it has it: later visits to
+/// pages with the same prop neither work it out nor send it again, as
+/// Laravel's `Inertia::once`. A full page load, or a reload that asks for
+/// it by name, sends it afresh. A deferred prop kept this way is not
+/// deferred again either.
+///
+/// ```gleam
+/// |> inertia.computed("plans", fn() { plans_json(load_plans(db)) })
+/// |> inertia.once("plans")
+/// ```
+pub fn once(page: Page, key: String) -> Page {
+  modify(page, key, "once", fn(prop) { Prop(..prop, once: Once(None)) })
+}
+
+/// Like `once`, but the browser asks for the prop again after `seconds`.
+pub fn once_for(page: Page, key: String, seconds seconds: Int) -> Page {
+  modify(page, key, "once_for", fn(prop) {
+    Prop(..prop, once: Once(Some(seconds)))
+  })
+}
+
+/// Change the prop `key`, which the page must already have.
+fn modify(page: Page, key: String, name: String, change: fn(Prop) -> Prop) {
+  case list.any(page.props, fn(prop) { prop.key == key }) {
+    False ->
+      panic as {
+        "howdy/inertia: "
+        <> name
+        <> "(\""
+        <> key
+        <> "\") names a prop the page does not have; add it first, with prop, defer or another"
+      }
+    True ->
+      Page(
+        ..page,
+        props: list.map(page.props, fn(prop) {
+          case prop.key == key {
+            True -> change(prop)
+            False -> prop
+          }
+        }),
+      )
+  }
 }
 
 /// Which page of results a `scroll` prop holds, and which come before and
@@ -606,28 +732,27 @@ pub fn page_name(pagination: Pagination, name: String) -> Pagination {
   Pagination(..pagination, page_name: name)
 }
 
-/// A page of `items` for Inertia's `InfiniteScroll` component, which loads
-/// the next or previous page as the visitor scrolls and adds it to what the
-/// page has, as Laravel's `Inertia::scroll`. The prop is `{"data": items}`.
+/// Make the list prop `key` a page of results for Inertia's
+/// `InfiniteScroll` component, which loads the next or previous page as
+/// the visitor scrolls and adds it to what the page has, as Laravel's
+/// `Inertia::scroll`. The prop is sent as `{"data": items}`.
 ///
 /// ```gleam
 /// use page <- query.int_or(ctx, "page", default: 1)
 /// let #(users, last) = users.page(db, page, per_page: 20)
 /// inertia.page("Users/Index")
-/// |> inertia.scroll("users", json.array(users, user_json), inertia.page_numbers(current: page, last:))
+/// |> inertia.prop("users", json.array(users, user_json))
+/// |> inertia.scroll("users", inertia.page_numbers(current: page, last:))
 /// |> inertia.respond(ctx)
 /// ```
-pub fn scroll(
-  page: Page,
-  key: String,
-  items: Json,
-  pagination: Pagination,
-) -> Page {
-  let value = fn() { json.object([#("data", items)]) }
-  push(
-    page,
-    Prop(..plain(key, value, Eager, Replace), scroll: Some(pagination)),
-  )
+///
+/// Add the prop with `defer` to load the first page after the page shows,
+/// and `match_on` to replace items that come again instead of repeating
+/// them.
+pub fn scroll(page: Page, key: String, pagination: Pagination) -> Page {
+  modify(page, key, "scroll", fn(prop) {
+    Prop(..prop, scroll: Some(pagination))
+  })
 }
 
 /// Make a prop live: the browser reloads it whenever one of `listeners`
@@ -680,6 +805,7 @@ pub fn without_ssr(page: Page) -> Page {
 /// the Inertia client after that.
 pub fn respond(page: Page, ctx: GuardedContext(guarded)) -> Response(Content) {
   let state = require_state("inertia.respond")
+  mark_page()
   // A prefetch is not a visit: it must leave the flash for the real one.
   case state.config.flash, is_prefetch(ctx.request) {
     Some(flash), False -> {
@@ -810,6 +936,7 @@ fn send(
         keys("mergeProps", resolved.merge),
         keys("prependProps", resolved.prepend),
         keys("deepMergeProps", resolved.deep_merge),
+        keys("matchPropsOn", resolved.match),
         keys("sharedProps", shared_keys),
         case resolved.deferred {
           [] -> []
@@ -889,6 +1016,7 @@ type Resolved {
     merge: List(String),
     prepend: List(String),
     deep_merge: List(String),
+    match: List(String),
     deferred: List(#(String, List(String))),
     once: List(#(String, Json)),
     scroll: List(#(String, Json)),
@@ -896,13 +1024,14 @@ type Resolved {
 }
 
 fn resolve(props: List(Prop), request: Asked) -> Resolved {
-  let Asked(partial:, reset:, ..) = request
+  let Asked(partial:, ..) = request
   let empty =
     Resolved(
       props: [],
       merge: [],
       prepend: [],
       deep_merge: [],
+      match: [],
       deferred: [],
       once: [],
       scroll: [],
@@ -915,16 +1044,21 @@ fn resolve(props: List(Prop), request: Asked) -> Resolved {
         Optional, None | Deferred(_), None -> False
         _, Some(partial) -> wanted(prop.key, partial)
       }
-      // A once prop the browser has is not sent again, unless a reload asks
-      // for it by name. Its metadata still is, so the browser keeps it.
-      let kept = case prop.once, send, request.inertia {
-        Once(_), True, True ->
+      let deferred = case prop.load, partial {
+        Deferred(group), None -> Some(group)
+        _, _ -> None
+      }
+      // A once prop the browser has is neither sent nor deferred again,
+      // unless a reload asks for it by name. Its metadata still is, so the
+      // browser keeps it.
+      let kept = case prop.once, request.inertia {
+        Once(_), True ->
           list.contains(request.except_once, prop.key)
           && !named(prop.key, partial)
-        _, _, _ -> False
+        _, _ -> False
       }
-      let acc = case prop.once, send {
-        Once(ttl), True -> {
+      let acc = case prop.once, send || option.is_some(deferred) {
+        Once(ttl), True if kept || send -> {
           let expires = case ttl {
             Some(seconds) -> json.int(request.now + seconds * 1000)
             None -> json.null()
@@ -942,48 +1076,12 @@ fn resolve(props: List(Prop), request: Asked) -> Resolved {
         }
         _, _ -> acc
       }
-      case send && !kept, prop.load, partial {
-        True, _, _ -> {
-          let acc =
-            Resolved(..acc, props: [#(prop.key, prop.value()), ..acc.props])
-          let resetting = list.contains(reset, prop.key)
-          let acc = case prop.merge, resetting {
-            _, True | Replace, _ -> acc
-            Append, False -> Resolved(..acc, merge: [prop.key, ..acc.merge])
-            Prepend, False ->
-              Resolved(..acc, prepend: [prop.key, ..acc.prepend])
-            DeepMerge, False ->
-              Resolved(..acc, deep_merge: [prop.key, ..acc.deep_merge])
-          }
-          case prop.scroll {
-            None -> acc
-            Some(pagination) -> {
-              let acc =
-                Resolved(..acc, scroll: [
-                  #(
-                    prop.key,
-                    json.object([
-                      #("pageName", json.string(pagination.page_name)),
-                      #("previousPage", pagination.previous),
-                      #("nextPage", pagination.next),
-                      #("currentPage", pagination.current),
-                      #("reset", json.bool(resetting)),
-                    ]),
-                  ),
-                  ..acc.scroll
-                ])
-              let path = prop.key <> ".data"
-              case resetting, request.prepend {
-                True, _ -> acc
-                False, True -> Resolved(..acc, prepend: [path, ..acc.prepend])
-                False, False -> Resolved(..acc, merge: [path, ..acc.merge])
-              }
-            }
-          }
-        }
-        False, Deferred(group), None ->
+      case kept, send, deferred {
+        True, _, _ -> acc
+        False, True, _ -> sent(acc, prop, request)
+        False, False, Some(group) ->
           Resolved(..acc, deferred: add_to_group(acc.deferred, group, prop.key))
-        False, _, _ -> acc
+        False, False, None -> acc
       }
     })
   Resolved(
@@ -991,11 +1089,61 @@ fn resolve(props: List(Prop), request: Asked) -> Resolved {
     merge: list.reverse(resolved.merge),
     prepend: list.reverse(resolved.prepend),
     deep_merge: list.reverse(resolved.deep_merge),
+    match: list.reverse(resolved.match),
     deferred: list.reverse(resolved.deferred)
       |> list.map(fn(group) { #(group.0, list.reverse(group.1)) }),
     once: list.reverse(resolved.once),
     scroll: list.reverse(resolved.scroll),
   )
+}
+
+/// Add a prop the response sends, with how the browser combines it.
+fn sent(acc: Resolved, prop: Prop, request: Asked) -> Resolved {
+  let resetting = list.contains(request.reset, prop.key)
+  let value = case prop.scroll {
+    None -> prop.value()
+    Some(_) -> json.object([#("data", prop.value())])
+  }
+  let acc = Resolved(..acc, props: [#(prop.key, value), ..acc.props])
+  // Where the items to merge are: the prop, or a scroll prop's data.
+  let #(path, merge) = case prop.scroll {
+    None -> #(prop.key, prop.merge)
+    Some(_) if request.prepend -> #(prop.key <> ".data", Prepend)
+    Some(_) -> #(prop.key <> ".data", Append)
+  }
+  let acc = case merge, resetting {
+    _, True | Replace, _ -> acc
+    Append, False -> Resolved(..acc, merge: [path, ..acc.merge])
+    Prepend, False -> Resolved(..acc, prepend: [path, ..acc.prepend])
+    DeepMerge, False -> Resolved(..acc, deep_merge: [path, ..acc.deep_merge])
+  }
+  let acc = case merge, resetting {
+    _, True | Replace, _ -> acc
+    _, False ->
+      Resolved(
+        ..acc,
+        match: list.fold(prop.match_on, acc.match, fn(match, field) {
+          [path <> "." <> field, ..match]
+        }),
+      )
+  }
+  case prop.scroll {
+    None -> acc
+    Some(pagination) ->
+      Resolved(..acc, scroll: [
+        #(
+          prop.key,
+          json.object([
+            #("pageName", json.string(pagination.page_name)),
+            #("previousPage", pagination.previous),
+            #("nextPage", pagination.next),
+            #("currentPage", pagination.current),
+            #("reset", json.bool(resetting)),
+          ]),
+        ),
+        ..acc.scroll
+      ])
+  }
 }
 
 /// Whether a partial reload names `key` in its `only` list.
@@ -1483,6 +1631,12 @@ fn now_ms() -> Int
 
 @external(erlang, "howdy_inertia_ffi", "put_state")
 fn put_state(state: State) -> Result(State, Nil)
+
+@external(erlang, "howdy_inertia_ffi", "mark_page")
+fn mark_page() -> Nil
+
+@external(erlang, "howdy_inertia_ffi", "take_page_mark")
+fn take_page_mark() -> Bool
 
 @external(erlang, "howdy_inertia_ffi", "get_state")
 fn get_state() -> Result(State, Nil)

@@ -45,6 +45,7 @@ pub fn app(store: Store) -> howdy.App {
     |> inertia.flash(messages)
     |> inertia.share(fn(_ctx) { [#("app", json.string("Howdy Inertia"))] })
     |> inertia.ssr
+    |> inertia.error_page("Error")
 
   howdy.new()
   |> howdy.middleware(inertia.middleware(pages))
@@ -58,6 +59,8 @@ pub fn app(store: Store) -> howdy.App {
   )
   |> howdy.controller(static.serve(at: "/build", from: "priv/static/build"))
   |> howdy.controller(routes(store, messages))
+  // Paths no route matches get the error page too.
+  |> howdy.not_found(fn(ctx) { controller.status(ctx, 404) })
 }
 
 fn routes(store: Store, messages: flash.Flash) -> controller.Controller {
@@ -112,7 +115,7 @@ fn feed(ctx: Context) -> Response(Content) {
     False -> []
   }
   inertia.page("Feed")
-  |> inertia.scroll(
+  |> inertia.prop(
     "posts",
     json.array(ids, fn(id) {
       json.object([
@@ -120,8 +123,10 @@ fn feed(ctx: Context) -> Response(Content) {
         #("title", json.string("Post " <> int.to_string(id))),
       ])
     }),
-    inertia.page_numbers(current: page, last:),
   )
+  |> inertia.scroll("posts", inertia.page_numbers(current: page, last:))
+  // A post that comes again replaces its old copy instead of repeating.
+  |> inertia.match_on("posts", "id")
   |> inertia.respond(ctx)
 }
 

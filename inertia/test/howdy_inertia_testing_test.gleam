@@ -36,7 +36,8 @@ fn app() -> howdy.App {
       )
       |> inertia.defer("activity", fn() { json.array([1, 2], json.int) })
       |> inertia.defer_in("stats", group: "slow", value: fn() { json.int(7) })
-      |> inertia.merge("posts", json.array([1], json.int))
+      |> inertia.prop("posts", json.array([1], json.int))
+      |> inertia.merge("posts")
       |> inertia.respond(ctx)
     })
     |> controller.get("/users/new", fn(ctx) {

@@ -54,20 +54,21 @@ fn app(config: inertia.Inertia) -> howdy.App {
     })
     |> controller.get("/plans", fn(ctx) {
       inertia.page("Plans")
-      |> inertia.once("plans", fn() { json.array(["free", "pro"], json.string) })
-      |> inertia.once_for("rates", seconds: 60, value: fn() { json.int(5) })
+      |> inertia.computed("plans", fn() {
+        json.array(["free", "pro"], json.string)
+      })
+      |> inertia.once("plans")
+      |> inertia.computed("rates", fn() { json.int(5) })
+      |> inertia.once_for("rates", seconds: 60)
       |> inertia.respond(ctx)
     })
     |> controller.get("/feed", fn(ctx) {
       inertia.page("Feed")
-      |> inertia.scroll(
-        "posts",
-        json.array([1, 2], json.int),
-        inertia.page_numbers(current: 2, last: 3),
-      )
+      |> inertia.prop("posts", json.array([1, 2], json.int))
+      |> inertia.scroll("posts", inertia.page_numbers(current: 2, last: 3))
+      |> inertia.prop("comments", json.array([], json.int))
       |> inertia.scroll(
         "comments",
-        json.array([], json.int),
         inertia.cursors(current: None, previous: None, next: Some("c9"))
           |> inertia.page_name("comments"),
       )
@@ -109,7 +110,8 @@ fn app(config: inertia.Inertia) -> howdy.App {
       |> inertia.always("now", json.int(12))
       |> inertia.defer("stats", fn() { json.int(1) })
       |> inertia.defer_in("feed", group: "slow", value: fn() { json.int(2) })
-      |> inertia.merge("posts", json.array([1, 2], json.int))
+      |> inertia.prop("posts", json.array([1, 2], json.int))
+      |> inertia.merge("posts")
       |> inertia.respond(ctx)
     })
     |> controller.put("/users/1", fn(ctx) {
