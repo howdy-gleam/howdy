@@ -6,7 +6,7 @@
 //// ```
 ////
 //// It writes `package.json`, `vite.config.js`, a `tsconfig.json`, the entry
-//// file and a `Home` page under `assets/`, and adds what Vite builds to
+//// file, a `Home` page and an `Error` page under `assets/`, and adds what Vite builds to
 //// `.gitignore`. Files that already exist are left alone. It then prints
 //// the Gleam to add to the app.
 
@@ -60,6 +60,7 @@ fn init(framework: Framework) -> Nil {
     #("tsconfig.json", tsconfig(framework)),
     #(entry, app(framework)),
     #(home_path(framework), home(framework)),
+    #(error_path(framework), error_page(framework)),
   ]
   |> list.each(fn(file) { write_new(file.0, file.1) })
   ignore(["/node_modules/", "/priv/hot", "/priv/static/build/", "/priv/ssr/"])
@@ -275,6 +276,81 @@ const count = ref(0)
   }
 }
 
+fn error_path(framework: Framework) -> String {
+  case framework {
+    React -> "assets/Pages/Error.tsx"
+    Vue -> "assets/Pages/Error.vue"
+    Svelte -> "assets/Pages/Error.svelte"
+  }
+}
+
+/// The page `inertia.error_page("Error")` shows when a visit fails.
+fn error_page(framework: Framework) -> String {
+  case framework {
+    React ->
+      "import { Head } from '@inertiajs/react'
+
+const titles: Record<number, string> = {
+  403: 'Not allowed',
+  404: 'Page not found',
+  429: 'Too many requests',
+  503: 'Back soon',
+}
+
+export default function Error({ status }: { status: number }) {
+  const title = titles[status] ?? 'Something went wrong'
+  return (
+    <>
+      <Head title={title} />
+      <h1>{title}</h1>
+      <p>Error {status}</p>
+    </>
+  )
+}
+"
+    Vue ->
+      "<script setup lang=\"ts\">
+import { Head } from '@inertiajs/vue3'
+import { computed } from 'vue'
+
+const props = defineProps<{ status: number }>()
+const titles: Record<number, string> = {
+  403: 'Not allowed',
+  404: 'Page not found',
+  429: 'Too many requests',
+  503: 'Back soon',
+}
+const title = computed(() => titles[props.status] ?? 'Something went wrong')
+</script>
+
+<template>
+  <Head :title=\"title\" />
+  <h1>{{ title }}</h1>
+  <p>Error {{ status }}</p>
+</template>
+"
+    Svelte ->
+      "<script lang=\"ts\">
+  let { status }: { status: number } = $props()
+  const titles: Record<number, string> = {
+    403: 'Not allowed',
+    404: 'Page not found',
+    429: 'Too many requests',
+    503: 'Back soon',
+  }
+  let title = $derived(titles[status] ?? 'Something went wrong')
+</script>
+
+<svelte:head>
+  <title>{title}</title>
+</svelte:head>
+
+<h1>{title}</h1>
+<p>Error {status}</p>
+"
+  }
+}
+
 fn next_steps(framework: Framework, entry: String) -> String {
   let name = case framework {
     React -> "React"
@@ -291,7 +367,9 @@ and serve the pages from the app:
   import howdy/inertia
   import howdy/static
 
-  let pages = inertia.new(inertia." <> name <> ", entry: \"" <> entry <> "\")
+  let pages =
+    inertia.new(inertia." <> name <> ", entry: \"" <> entry <> "\")
+    |> inertia.error_page(\"Error\")
 
   howdy.new()
   |> howdy.middleware(inertia.middleware(pages))
@@ -302,6 +380,7 @@ and serve the pages from the app:
       inertia.render(ctx, \"Home\", [#(\"greeting\", json.string(\"Howdy\"))])
     }),
   )
+  |> howdy.not_found(fn(ctx) { controller.status(ctx, 404) })
 
 Then run `npx vite` and `gleam run` side by side. For a release, run
 `npm run build`; add `|> inertia.ssr` to render pages on the server, with

@@ -31,6 +31,7 @@
 //// `303` redirects and `Vary`.
 
 import gleam/dict
+import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode
 import gleam/http
 import gleam/http/request.{type Request}
@@ -256,8 +257,9 @@ pub fn error_page(config: Inertia, component: String) -> Inertia {
 /// server instead, so there is nothing else to start.
 ///
 /// When the server cannot be reached, answers with an error, or takes more
-/// than five seconds, the failure is logged and the page is rendered in the
-/// browser as it would be without SSR. Inertia's own JSON visits are never
+/// than five seconds, the failure is logged, at most every ten seconds for
+/// each page, and the page is rendered in the browser as it would be
+/// without SSR. Inertia's own JSON visits are never
 /// rendered on the server.
 pub fn ssr(config: Inertia) -> Inertia {
   Inertia(..config, ssr: Some("http://127.0.0.1:13714"))
@@ -465,6 +467,7 @@ pub opaque type Page {
     ssr: Bool,
     live: List(#(String, List(live.Listener))),
     throttles: List(#(String, Int)),
+    head: List(String),
   )
 }
 
@@ -545,6 +548,7 @@ pub fn page(component: String) -> Page {
     ssr: True,
     live: [],
     throttles: [],
+    head: [],
   )
 }
 
@@ -801,6 +805,50 @@ pub fn without_ssr(page: Page) -> Page {
   Page(..page, ssr: False)
 }
 
+/// A `<meta>` tag for the page's `<head>`, such as a description or an
+/// Open Graph tag for link previews, the way Laravel apps pass view data
+/// to the root template. Names starting `og:` or `article:` are written as
+/// `property`, as Open Graph wants; others as `name`. Both values are
+/// escaped.
+///
+/// ```gleam
+/// inertia.page("Posts/Show")
+/// |> inertia.prop("post", post_json(post))
+/// |> inertia.meta("description", post.summary)
+/// |> inertia.meta("og:title", post.title)
+/// |> inertia.respond(ctx)
+/// ```
+///
+/// Tags from the Gleam side are in the HTML of a first visit, which is what
+/// search engines and link previews read. Later Inertia visits don't
+/// change the `<head>`; use the frontend's `<Head>` component for tags
+/// that should follow the visitor around the app.
+pub fn meta(page: Page, name: String, content: String) -> Page {
+  let attribute = case
+    string.starts_with(name, "og:") || string.starts_with(name, "article:")
+  {
+    True -> "property"
+    False -> "name"
+  }
+  head(
+    page,
+    "<meta "
+      <> attribute
+      <> "=\""
+      <> vite.attribute(name)
+      <> "\" content=\""
+      <> vite.attribute(content)
+      <> "\">",
+  )
+}
+
+/// Add `html` to the page's `<head>` on a first visit, such as a canonical
+/// link. It is written as it is, so escape anything that came from a
+/// visitor; `meta` does that for meta tags.
+pub fn head(page: Page, html: String) -> Page {
+  Page(..page, head: list.append(page.head, [html]))
+}
+
 /// Send the page: the HTML document on a first visit, the page as JSON to
 /// the Inertia client after that.
 pub fn respond(page: Page, ctx: GuardedContext(guarded)) -> Response(Content) {
@@ -974,19 +1022,28 @@ fn send(
             Ok(Some(rendered)) -> #(rendered.head, rendered.body)
             Ok(None) -> #([], client_app(page_text))
             Error(reason) -> {
-              logging.log(
-                logging.Warning,
-                "howdy/inertia: "
-                  <> page.component
-                  <> " is rendered in the browser instead: "
-                  <> reason,
-              )
+              // While the renderer is down every request fails; say so for
+              // each page every ten seconds rather than on every request.
+              case warn_at_most_every("ssr:" <> page.component, 10_000) {
+                True ->
+                  logging.log(
+                    logging.Warning,
+                    "howdy/inertia: "
+                      <> page.component
+                      <> " is rendered in the browser instead: "
+                      <> reason,
+                  )
+                False -> Nil
+              }
               #([], client_app(page_text))
             }
           }
       }
       let head =
-        [vite.tags(config.vite, assets), ..rendered_head]
+        [
+          vite.tags(config.vite, assets),
+          ..list.append(page.head, rendered_head)
+        ]
         |> string.join("\n")
       controller.html(
         ctx,
@@ -1104,6 +1161,10 @@ fn sent(acc: Resolved, prop: Prop, request: Asked) -> Resolved {
     None -> prop.value()
     Some(_) -> json.object([#("data", prop.value())])
   }
+  let value = case request.partial {
+    Some(partial) -> nested(prop.key, value, partial)
+    None -> value
+  }
   let acc = Resolved(..acc, props: [#(prop.key, value), ..acc.props])
   // Where the items to merge are: the prop, or a scroll prop's data.
   let #(path, merge) = case prop.scroll {
@@ -1146,6 +1207,112 @@ fn sent(acc: Resolved, prop: Prop, request: Asked) -> Resolved {
   }
 }
 
+// -- Nested partial reloads --------------------------------------------------
+
+/// The part of the prop `key` that a partial reload naming nested paths,
+/// such as `auth.user` or `auth.user.permissions`, asks for: only those
+/// under `only`, none of those under `except`. The browser merges it into
+/// the prop it has, so the rest stays as it was.
+fn nested(key: String, value: Json, partial: Partial) -> Json {
+  let only = case partial.only {
+    None -> []
+    Some(paths) ->
+      case list.contains(paths, key) {
+        True -> []
+        False -> below(key, paths)
+      }
+  }
+  let except = below(key, partial.except)
+  case only, except {
+    [], [] -> value
+    _, _ ->
+      case json.parse(json.to_string(value), decode.dynamic) {
+        Ok(read) -> pick(read, only, except)
+        // Never the case for JSON this module wrote; send it whole.
+        Error(_) -> value
+      }
+  }
+}
+
+/// The paths in `paths` inside the prop `key`, split into segments:
+/// `auth.user.name` is `["user", "name"]` inside `auth`.
+fn below(key: String, paths: List(String)) -> List(List(String)) {
+  list.filter_map(paths, fn(path) {
+    case string.split(path, ".") {
+      [first, _, ..] as segments if first == key -> Ok(list.drop(segments, 1))
+      _ -> Error(Nil)
+    }
+  })
+}
+
+/// `value` with only the fields `only` leads to, all of them when it is
+/// empty, and without those `except` names. A value that is not an object,
+/// such as a list, is kept whole.
+fn pick(
+  value: Dynamic,
+  only: List(List(String)),
+  except: List(List(String)),
+) -> Json {
+  case decode.run(value, decode.dict(decode.string, decode.dynamic)) {
+    Error(_) -> from_dynamic(value)
+    Ok(fields) ->
+      dict.to_list(fields)
+      |> list.sort(fn(a, b) { string.compare(a.0, b.0) })
+      |> list.filter_map(fn(field) {
+        let #(name, value) = field
+        let only_here = inside(name, only)
+        let except_here = inside(name, except)
+        let selected = only == [] || only_here != []
+        let removed = list.contains(except_here, [])
+        case selected && !removed {
+          False -> Error(Nil)
+          True -> {
+            // A path that ends here selects the whole field.
+            let only_rest = case list.contains(only_here, []) {
+              True -> []
+              False -> only_here
+            }
+            case only_rest, except_here {
+              [], [] -> Ok(#(name, from_dynamic(value)))
+              _, _ -> Ok(#(name, pick(value, only_rest, except_here)))
+            }
+          }
+        }
+      })
+      |> json.object
+  }
+}
+
+/// The rest of each path in `paths` that starts at `name`.
+fn inside(name: String, paths: List(List(String))) -> List(List(String)) {
+  list.filter_map(paths, fn(path) {
+    case path {
+      [first, ..rest] if first == name -> Ok(rest)
+      _ -> Error(Nil)
+    }
+  })
+}
+
+/// Encode a value read back from JSON.
+fn from_dynamic(value: Dynamic) -> Json {
+  let decoder =
+    decode.one_of(decode.string |> decode.map(json.string), [
+      decode.bool |> decode.map(json.bool),
+      decode.int |> decode.map(json.int),
+      decode.float |> decode.map(json.float),
+      decode.list(decode.dynamic)
+        |> decode.map(json.array(_, from_dynamic)),
+      decode.dict(decode.string, decode.dynamic)
+        |> decode.map(fn(fields) {
+          dict.to_list(fields)
+          |> list.sort(fn(a, b) { string.compare(a.0, b.0) })
+          |> list.map(fn(field) { #(field.0, from_dynamic(field.1)) })
+          |> json.object
+        }),
+    ])
+  decode.run(value, decoder) |> result.unwrap(json.null())
+}
+
 /// Whether a partial reload names `key` in its `only` list.
 fn named(key: String, partial: Option(Partial)) -> Bool {
   case partial {
@@ -1154,8 +1321,8 @@ fn named(key: String, partial: Option(Partial)) -> Bool {
   }
 }
 
-/// Whether a partial reload asks for `key`. `only` may name a nested prop,
-/// `auth.user`, which sends the whole of `auth`.
+/// Whether a partial reload asks for `key`, or part of it, such as
+/// `auth.user`; `nested` then picks out the part.
 fn wanted(key: String, partial: Partial) -> Bool {
   let only = case partial.only {
     None -> True
@@ -1631,6 +1798,9 @@ fn now_ms() -> Int
 
 @external(erlang, "howdy_inertia_ffi", "put_state")
 fn put_state(state: State) -> Result(State, Nil)
+
+@external(erlang, "howdy_inertia_ffi", "warn_at_most_every")
+fn warn_at_most_every(key: String, interval_ms: Int) -> Bool
 
 @external(erlang, "howdy_inertia_ffi", "mark_page")
 fn mark_page() -> Nil

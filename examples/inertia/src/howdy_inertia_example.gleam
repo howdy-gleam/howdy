@@ -93,6 +93,13 @@ fn routes(store: Store, messages: flash.Flash) -> controller.Controller {
 fn home(ctx: Context, store: Store) -> Response(Content) {
   inertia.page("Home")
   |> inertia.prop("greeting", json.string("Howdy from Gleam"))
+  // The page reloads just `server.visits`; `server.name` stays as it was.
+  |> inertia.computed("server", fn() {
+    json.object([
+      #("name", json.string("howdy")),
+      #("visits", json.int(call(store, Visit))),
+    ])
+  })
   |> inertia.defer("stats", fn() {
     let contacts = list.length(call(store, AllContacts))
     json.object([#("contacts", json.int(contacts))])
@@ -227,15 +234,16 @@ pub opaque type Message {
   AddContact(Contact)
   GetStatus(id: String, reply: process.Subject(String))
   SetStatus(id: String, status: String)
+  Visit(reply: process.Subject(Int))
 }
 
 type State {
-  State(contacts: List(Contact), statuses: List(#(String, String)))
+  State(contacts: List(Contact), statuses: List(#(String, String)), visits: Int)
 }
 
 pub fn start_store() -> Store {
   let assert Ok(started) =
-    actor.new(State(contacts: [], statuses: []))
+    actor.new(State(contacts: [], statuses: [], visits: 0))
     |> actor.on_message(fn(state: State, message) {
       case message {
         AllContacts(reply) -> {
@@ -256,6 +264,10 @@ pub fn start_store() -> Store {
           actor.continue(
             State(..state, statuses: list.key_set(state.statuses, id, status)),
           )
+        Visit(reply) -> {
+          process.send(reply, state.visits + 1)
+          actor.continue(State(..state, visits: state.visits + 1))
+        }
       }
     })
     |> actor.start

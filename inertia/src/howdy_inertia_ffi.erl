@@ -1,6 +1,7 @@
 -module(howdy_inertia_ffi).
 -export([put_state/1, get_state/0, restore_state/1, cached/1, cache/2, md5_hex/1,
-         random_id/0, now_ms/0, mark_page/0, take_page_mark/0]).
+         random_id/0, now_ms/0, mark_page/0, take_page_mark/0,
+         warn_at_most_every/2]).
 
 -define(STATE, howdy_inertia_state).
 
@@ -57,3 +58,13 @@ mark_page() ->
 
 take_page_mark() ->
     erlang:erase(howdy_inertia_page) =:= true.
+
+%% Whether to log a warning under `Key` now: the first time, then at most
+%% once every `IntervalMs`.
+warn_at_most_every(Key, IntervalMs) ->
+    Now = erlang:monotonic_time(millisecond),
+    Term = {howdy_inertia_warned, Key},
+    case persistent_term:get(Term, undefined) of
+        Last when is_integer(Last), Now - Last < IntervalMs -> false;
+        _ -> persistent_term:put(Term, Now), true
+    end.

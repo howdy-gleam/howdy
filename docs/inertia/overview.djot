@@ -130,6 +130,14 @@ when the page has no such prop.
 Partial reloads, such as `router.reload({ only: ["users"] })`, only run the
 `computed`, `optional` and deferred functions for the props they ask for.
 
+A partial reload can name part of a prop, as in
+`router.reload({ only: ["auth.user"] })` or
+`router.reload({ except: ["auth.user.permissions"] })`. The response then
+carries just that part, and the browser merges it into the prop it has,
+keeping the rest. The prop is still worked out whole to get there, so
+split a prop whose parts are slow to load into props of their own. A path
+into a list, such as `users.0.name`, gets the whole list.
+
 `inertia.encrypt` and `inertia.clear_history` set the history flags for one
 page, and `inertia.encrypt_history` sets them for every page.
 
@@ -410,7 +418,7 @@ npm install
 ```
 
 It writes `package.json`, `vite.config.js`, a `tsconfig.json`, the entry
-file and a first page under `assets/`, and adds what Vite builds to
+file, a first page and an `Error` page under `assets/`, and adds what Vite builds to
 `.gitignore`. Files that already exist are left alone, and it prints the
 Gleam to add to the app.
 
@@ -492,7 +500,8 @@ Inertia's later visits are JSON and never touch it.
 
 If the renderer is down, fails on a page or takes more than five seconds,
 the app logs why and sends the page to be rendered in the browser, as it
-would without SSR. Nothing breaks, but the logs show it. A page that
+would without SSR. Nothing breaks, but the logs show it, at most every ten
+seconds for each page while it keeps failing. A page that
 can only work in the browser, such as one built around a charting library
 that needs the DOM, can skip the renderer with `inertia.without_ssr`:
 
@@ -544,6 +553,23 @@ head, its `<title>` among them; the default layout then leaves out its own
 title, and yours should too.
 `root.title` is the configured title as plain text. The default layout
 escapes it, and yours should too if it may contain `<` or `&`.
+
+A page can add to the head of its first visit, for search engines and
+link previews, the way Laravel passes view data to the root template:
+
+```gleam
+inertia.page("Posts/Show")
+|> inertia.prop("post", post_json(post))
+|> inertia.meta("description", post.summary)
+|> inertia.meta("og:title", post.title)
+|> inertia.head("<link rel=\"canonical\" href=\"" <> url <> "\">")
+|> inertia.respond(ctx)
+```
+
+`meta` escapes its values and writes Open Graph names as `property`.
+`head` adds HTML as it is, so escape what a visitor wrote. Both land in
+`root.head`. Later Inertia visits don't change the head; tags that should
+change as the visitor moves around belong in the frontend's `<Head>`.
 
 ## Testing
 
@@ -616,6 +642,4 @@ original request again with `testing.cookie`.
 
 ## What is not supported yet
 
-Presence and encrypted channels for live props are not supported yet. A
-partial reload that asks for a nested prop such as `auth.user` gets the
-whole of `auth`.
+Presence and encrypted channels for live props are not supported yet.

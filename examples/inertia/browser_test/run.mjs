@@ -45,6 +45,16 @@ await run(
       await page.until(`${text('#stats')}.endsWith('contacts saved')`);
     },
 
+    async 'a reload of a nested prop changes just that part'(page) {
+      await page.goto('/')
+      await page.evaluate('window.marker = 1')
+      const before = Number(await page.evaluate(text('#visits')))
+      await page.click('#recount')
+      await page.until(`Number(${text('#visits')}) > ${before}`)
+      equal(await page.evaluate(text('#server-name')), 'howdy', 'the rest of the prop is kept')
+      equal(await page.evaluate('window.marker'), 1, 'without reloading')
+    },
+
     async 'links visit pages without reloading'(page) {
       await page.goto('/');
       await page.evaluate('window.marker = 1');

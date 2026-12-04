@@ -18,6 +18,15 @@ await run(
       equal(await page.evaluate(`document.querySelectorAll('h1').length`), 1, 'one heading')
       equal(await page.evaluate('document.title'), 'Home', 'title')
     },
+    async 'a missing page shows the error page'(page) {
+      const res = await fetch(`${BASE}/nowhere`, { headers: { accept: 'text/html' } })
+      equal(res.status, 404, 'status code')
+      ok(/<h1[^>]*>Page not found<\/h1>/.test(await res.text()), 'rendered on the server')
+
+      await page.goto('/nowhere')
+      await page.until(`document.querySelector('h1')?.textContent === 'Page not found'`)
+      equal(await page.evaluate('document.title'), 'Page not found', 'title')
+    },
   },
   { base: BASE },
 )

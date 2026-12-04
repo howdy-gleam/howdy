@@ -11,7 +11,7 @@ gleam run -m howdy/inertia/init react     # or vue, or svelte
 npm install
 ```
 
-`init` writes the Vite config, the entry file and a first page, using the
+`init` writes the Vite config, the entry file, a first page and an error page, using the
 Vite plugin and live props transport from the
 [`@howdy/inertia`](https://github.com/howdy-gleam/howdy/blob/v1.0.1/inertia/npm/README.md) npm package.
 

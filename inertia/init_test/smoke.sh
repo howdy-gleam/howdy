@@ -52,7 +52,10 @@ import howdy/inertia
 import howdy/static
 
 pub fn main() {
-  let pages = inertia.new(inertia.$name, entry: "$entry") |> inertia.ssr
+  let pages =
+    inertia.new(inertia.$name, entry: "$entry")
+    |> inertia.ssr
+    |> inertia.error_page("Error")
   let assert Ok(_) =
     howdy.new()
     |> howdy.middleware(inertia.middleware(pages))
@@ -63,6 +66,7 @@ pub fn main() {
         inertia.render(ctx, "Home", [#("greeting", json.string("Howdy"))])
       }),
     )
+    |> howdy.not_found(fn(ctx) { controller.status(ctx, 404) })
     |> howdy.bind(to: "127.0.0.1")
     |> howdy.listening(on: 8799)
     |> howdy.start

@@ -4,6 +4,7 @@ import gleam/dynamic/decode
 import gleam/http/response
 import gleam/json
 import gleam/option.{None}
+import gleam/string
 import howdy
 import howdy/content
 import howdy/controller
@@ -43,6 +44,36 @@ fn app() -> howdy.App {
       |> inertia.defer("posts", fn() { users })
       |> inertia.scroll("posts", inertia.page_numbers(current: 1, last: 2))
       |> inertia.match_on("posts", "id")
+      |> inertia.respond(ctx)
+    })
+    |> controller.get("/post", fn(ctx) {
+      inertia.page("Post")
+      |> inertia.meta("description", "Tips & \"tricks\" <b>")
+      |> inertia.meta("og:title", "Howdy")
+      |> inertia.head(
+        "<link rel=\"canonical\" href=\"https://acme.test/post\">",
+      )
+      |> inertia.respond(ctx)
+    })
+    |> controller.get("/account", fn(ctx) {
+      inertia.page("Account")
+      |> inertia.prop(
+        "auth",
+        json.object([
+          #(
+            "user",
+            json.object([
+              #("name", json.string("Ann")),
+              #("admin", json.bool(True)),
+              #("permissions", json.array(["edit", "delete"], json.string)),
+              #("score", json.float(1.5)),
+              #("manager", json.null()),
+            ]),
+          ),
+          #("team", json.object([#("name", json.string("Core"))])),
+        ]),
+      )
+      |> inertia.prop("teams", json.array([1, 2], json.int))
       |> inertia.respond(ctx)
     })
     |> controller.get("/plans", fn(ctx) {
@@ -202,3 +233,130 @@ pub fn page_fails_on_a_redirect_test() {
 
 @external(erlang, "howdy_inertia_test_ffi", "crashes")
 fn crashes(run: fn() -> a) -> Bool
+
+// -- Nested partial reloads --------------------------------------------------
+
+fn account() -> inertia_testing.Page {
+  first_visit("/account")
+}
+
+pub fn only_a_nested_prop_sends_just_that_part_test() {
+  let page =
+    inertia_testing.reload(account(), only: ["auth.user.name"])
+    |> testing.send(app())
+    |> inertia_testing.page
+
+  assert inertia_testing.prop(page, "auth.user.name", decode.string)
+    == Ok("Ann")
+  assert !inertia_testing.has(page, "auth.user.admin")
+  assert !inertia_testing.has(page, "auth.team")
+  assert !inertia_testing.has(page, "teams")
+}
+
+pub fn a_nested_object_is_sent_whole_with_every_kind_of_value_test() {
+  let page =
+    inertia_testing.reload(account(), only: ["auth.user"])
+    |> testing.send(app())
+    |> inertia_testing.page
+
+  assert inertia_testing.prop(page, "auth.user.admin", decode.bool) == Ok(True)
+  assert inertia_testing.prop(page, "auth.user.score", decode.float) == Ok(1.5)
+  assert inertia_testing.prop(page, "auth.user.permissions.1", decode.string)
+    == Ok("delete")
+  assert inertia_testing.prop(
+      page,
+      "auth.user.manager",
+      decode.optional(decode.string),
+    )
+    == Ok(None)
+  assert !inertia_testing.has(page, "auth.team")
+}
+
+pub fn several_nested_props_and_whole_props_mix_test() {
+  let page =
+    inertia_testing.reload(account(), only: [
+      "auth.team", "auth.user.name", "teams",
+    ])
+    |> testing.send(app())
+    |> inertia_testing.page
+
+  assert inertia_testing.prop(page, "auth.team.name", decode.string)
+    == Ok("Core")
+  assert inertia_testing.prop(page, "auth.user.name", decode.string)
+    == Ok("Ann")
+  assert !inertia_testing.has(page, "auth.user.admin")
+  assert inertia_testing.prop(page, "teams", decode.list(decode.int))
+    == Ok([1, 2])
+}
+
+pub fn naming_the_prop_itself_sends_all_of_it_test() {
+  let page =
+    inertia_testing.reload(account(), only: ["auth", "auth.user.name"])
+    |> testing.send(app())
+    |> inertia_testing.page
+
+  assert inertia_testing.has(page, "auth.team.name")
+  assert inertia_testing.has(page, "auth.user.admin")
+}
+
+pub fn except_a_nested_prop_leaves_out_just_that_part_test() {
+  let page =
+    inertia_testing.reload_except(account(), except: ["auth.user.permissions"])
+    |> testing.send(app())
+    |> inertia_testing.page
+
+  assert !inertia_testing.has(page, "auth.user.permissions")
+  assert inertia_testing.prop(page, "auth.user.name", decode.string)
+    == Ok("Ann")
+  assert inertia_testing.has(page, "auth.team.name")
+  assert inertia_testing.has(page, "teams")
+}
+
+pub fn a_path_into_a_list_keeps_the_list_whole_test() {
+  let page =
+    inertia_testing.reload(account(), only: ["auth.user.permissions.0"])
+    |> testing.send(app())
+    |> inertia_testing.page
+
+  assert inertia_testing.prop(
+      page,
+      "auth.user.permissions",
+      decode.list(decode.string),
+    )
+    == Ok(["edit", "delete"])
+  assert !inertia_testing.has(page, "auth.user.name")
+}
+
+pub fn a_full_visit_sends_everything_test() {
+  let page = account()
+  assert inertia_testing.has(page, "auth.user.permissions")
+  assert inertia_testing.has(page, "auth.team.name")
+}
+
+// -- The document's head -----------------------------------------------------
+
+pub fn meta_tags_go_in_the_head_escaped_test() {
+  let html = testing.get("/post") |> testing.send(app()) |> testing.text
+
+  assert string.contains(
+    html,
+    "<meta name=\"description\" content=\"Tips &amp; &quot;tricks&quot; &lt;b&gt;\">",
+  )
+  assert string.contains(html, "<meta property=\"og:title\" content=\"Howdy\">")
+  assert string.contains(
+    html,
+    "<link rel=\"canonical\" href=\"https://acme.test/post\">",
+  )
+  let assert Ok(#(head, _)) = string.split_once(html, "</head>")
+  assert string.contains(head, "og:title")
+}
+
+pub fn inertia_visits_carry_no_head_tags_test() {
+  let page = first_visit("/post")
+  let res =
+    testing.get("/post")
+    |> inertia_testing.from(page)
+    |> testing.send(app())
+
+  assert !string.contains(testing.text(res), "og:title")
+}
