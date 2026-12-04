@@ -45,9 +45,11 @@ import howdy/content.{type Content}
 import howdy/context.{type Body}
 import howdy/controller.{type Context, type GuardedContext, type Middleware}
 import howdy/flash.{type Flash}
+import howdy/inertia/internal/ssr
 import howdy/inertia/internal/vite
 import howdy/problem
 import howdy/validate.{type FieldError}
+import logging
 
 // -- Configuration -----------------------------------------------------------
 
@@ -61,8 +63,11 @@ pub type Framework {
 }
 
 /// The parts of the HTML document a layout puts together. `head` holds the
-/// tags that load the assets and `app` the element the page mounts on;
-/// both are HTML and go in as they are. `title` is text and needs escaping.
+/// tags that load the assets, and with server-side rendering the head
+/// elements the page rendered, such as its `<title>`. `app` holds the page:
+/// its data and the element it mounts on, already rendered when the server
+/// rendered it. Both are HTML and go in as they are. `title` is the
+/// configured title as text, and needs escaping.
 pub type Root {
   Root(title: String, head: String, app: String)
 }
@@ -79,6 +84,7 @@ pub opaque type Inertia {
     messages: fn(Request(Body)) -> problem.Messages,
     encrypt_history: Bool,
     version: Option(String),
+    ssr: Option(String),
   )
 }
 
@@ -105,6 +111,7 @@ pub fn new(framework: Framework, entry entry: String) -> Inertia {
     messages: fn(_) { problem.english() },
     encrypt_history: False,
     version: None,
+    ssr: None,
   )
 }
 
@@ -193,6 +200,65 @@ pub fn encrypt_history(config: Inertia) -> Inertia {
 pub fn version(config: Inertia, version: String) -> Inertia {
   Inertia(..config, version: Some(version))
 }
+
+/// Render pages to HTML on the server before sending them, so the first
+/// visit shows content before any JavaScript runs and search engines see
+/// it. The browser then hydrates the page instead of rendering it again.
+///
+/// Pages are rendered by Inertia's SSR server, a Node process built with
+/// `vite build --ssr` and expected at `http://127.0.0.1:13714`; see
+/// `ssr_url`. While `vite` runs in development they are rendered by its dev
+/// server instead, so there is nothing else to start.
+///
+/// When the server cannot be reached, answers with an error, or takes more
+/// than five seconds, the failure is logged and the page is rendered in the
+/// browser as it would be without SSR. Inertia's own JSON visits are never
+/// rendered on the server.
+pub fn ssr(config: Inertia) -> Inertia {
+  Inertia(..config, ssr: Some("http://127.0.0.1:13714"))
+}
+
+/// Render pages on the server, as `ssr` does, with the SSR server at `url`.
+pub fn ssr_url(config: Inertia, url: String) -> Inertia {
+  let url = case string.ends_with(url, "/") {
+    True -> string.drop_end(url, 1)
+    False -> url
+  }
+  Inertia(..config, ssr: Some(url))
+}
+
+/// A check for `howdy/health` that whatever renders pages on the server is
+/// up: the SSR server's `/health`, or the Vite dev server while it runs.
+/// It passes when server-side rendering is off.
+///
+/// Pages are still served when the renderer is down, just rendered in the
+/// browser, so you may not want it to take the app out of a load balancer.
+/// Give it a health endpoint of its own for monitoring instead:
+///
+/// ```gleam
+/// howdy.new()
+/// |> howdy.health_check(health.new())
+/// |> howdy.health_check(
+///   health.new()
+///   |> health.at("/up/ssr")
+///   |> health.check("ssr", inertia.ssr_health_check(pages)),
+/// )
+/// ```
+pub fn ssr_health_check(config: Inertia) -> fn() -> Result(Nil, String) {
+  fn() {
+    case config.ssr {
+      None -> Ok(Nil)
+      Some(url) ->
+        case vite.assets(config.vite) {
+          vite.Dev(url: vite_url) ->
+            ssr.ping(vite_url <> "/@vite/client", ssr_ping_timeout)
+          _ -> ssr.ping(url <> "/health", ssr_ping_timeout)
+        }
+    }
+  }
+}
+
+const ssr_ping_timeout = 1000
 
 // -- Middleware --------------------------------------------------------------
 
@@ -303,6 +369,7 @@ pub opaque type Page {
     errors: List(#(String, String)),
     encrypt_history: Option(Bool),
     clear_history: Bool,
+    ssr: Bool,
   )
 }
 
@@ -361,6 +428,7 @@ pub fn page(component: String) -> Page {
     errors: [],
     encrypt_history: None,
     clear_history: False,
+    ssr: True,
   )
 }
 
@@ -442,6 +510,12 @@ pub fn encrypt(page: Page) -> Page {
 /// shown after signing out.
 pub fn clear_history(page: Page) -> Page {
   Page(..page, clear_history: True)
+}
+
+/// Render this page in the browser even when the app renders pages on the
+/// server, such as a page built around a library that needs the DOM.
+pub fn without_ssr(page: Page) -> Page {
+  Page(..page, ssr: False)
 }
 
 /// Send the page: the HTML document on a first visit, the page as JSON to
@@ -564,11 +638,28 @@ fn send(
       controller.json(ctx, page_json)
       |> response.set_header("x-inertia", "true")
     False -> {
-      let app =
-        "<script data-page=\"app\" type=\"application/json\">"
-        <> script_safe(json.to_string(page_json))
-        <> "</script>\n<div id=\"app\"></div>"
-      let head = vite.tags(config.vite, assets)
+      let page_text = json.to_string(page_json)
+      let #(rendered_head, app) = case server_render(config, page, assets) {
+        None -> #([], client_app(page_text))
+        Some(endpoint) ->
+          case ssr.render(endpoint, page_text, ssr_timeout) {
+            Ok(Some(rendered)) -> #(rendered.head, rendered.body)
+            Ok(None) -> #([], client_app(page_text))
+            Error(reason) -> {
+              logging.log(
+                logging.Warning,
+                "howdy/inertia: "
+                  <> page.component
+                  <> " is rendered in the browser instead: "
+                  <> reason,
+              )
+              #([], client_app(page_text))
+            }
+          }
+      }
+      let head =
+        [vite.tags(config.vite, assets), ..rendered_head]
+        |> string.join("\n")
       controller.html(
         ctx,
         config.layout(Root(title: config.title, head:, app:)),
@@ -735,14 +826,41 @@ fn errors_json(errors: List(StoredError)) -> Json {
   ))
 }
 
+const ssr_timeout = 5000
+
+/// Where to render the page on the server, if anywhere: Vite's dev
+/// endpoint while it runs, otherwise the SSR server.
+fn server_render(
+  config: Inertia,
+  page: Page,
+  assets: vite.Assets,
+) -> Option(String) {
+  case config.ssr, page.ssr, assets {
+    Some(_), True, vite.Dev(url:) -> Some(url <> "/__inertia_ssr")
+    Some(url), True, _ -> Some(url <> "/render")
+    _, _, _ -> None
+  }
+}
+
+/// The page for the client to render: its data, and the element to mount on.
+fn client_app(page_json: String) -> String {
+  "<script data-page=\"app\" type=\"application/json\">"
+  <> script_safe(page_json)
+  <> "</script>\n<div id=\"app\"></div>"
+}
+
 fn default_layout(root: Root) -> String {
+  // A page rendered on the server brings its own title.
+  let title = case string.contains(root.head, "<title") {
+    True -> ""
+    False -> "<title>" <> vite.attribute(root.title) <> "</title>\n"
+  }
   "<!doctype html>
 <html lang=\"en\">
 <head>
 <meta charset=\"utf-8\">
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
-<title>" <> vite.attribute(root.title) <> "</title>
-" <> root.head <> "
+" <> title <> root.head <> "
 </head>
 <body>
 " <> root.app <> "

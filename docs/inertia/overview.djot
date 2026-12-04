@@ -170,23 +170,29 @@ Read them with `usePage().flash.messages`, a list of `{ level, text }`.
 ## The frontend
 
 The Gleam side only needs to know where Vite builds to and whether its
-dev server is running. Add this small plugin to `vite.config.js`. It
-builds into `priv/static/build` with a manifest, and writes the dev
-server's address to `priv/hot` while `vite` runs:
+dev server is running. Add this small plugin to `vite.config.js`, next to
+Inertia's own `@inertiajs/vite`. It builds into `priv/static/build` with a
+manifest, builds the server-side renderer into `priv/ssr`, and writes the
+dev server's address to `priv/hot` while `vite` runs:
 
 ```js
 // vite.config.js
 import { defineConfig } from 'vite'
+import inertia from '@inertiajs/vite'
 import react from '@vitejs/plugin-react' // or vue() / svelte()
 import fs from 'node:fs'
 
-function howdy({ input, hotFile = 'priv/hot', outDir = 'priv/static/build', base = '/build/', port = 5173 }) {
+function howdy({ input, hotFile = 'priv/hot', outDir = 'priv/static/build', ssrOutDir = 'priv/ssr', base = '/build/', port = 5173 }) {
   return {
     name: 'howdy',
-    config: (_, { command }) => ({
+    config: (_, { command, isSsrBuild }) => ({
       base: command === 'build' ? base : '/',
       server: { port, strictPort: true, origin: `http://localhost:${port}` },
-      build: { manifest: true, outDir, emptyOutDir: true, rollupOptions: { input } },
+      build: isSsrBuild
+        ? { outDir: ssrOutDir, emptyOutDir: true }
+        : { manifest: true, outDir, emptyOutDir: true, rollupOptions: { input } },
+      // The server bundle carries its dependencies, so it runs without node_modules.
+      ...(isSsrBuild ? { ssr: { noExternal: true } } : {}),
     }),
     configureServer(server) {
       server.httpServer?.once('listening', () => fs.writeFileSync(hotFile, `http://localhost:${port}`))
@@ -198,59 +204,21 @@ function howdy({ input, hotFile = 'priv/hot', outDir = 'priv/static/build', base
 }
 
 export default defineConfig({
-  plugins: [howdy({ input: 'assets/app.tsx' }), react()],
+  plugins: [howdy({ input: 'assets/app.tsx' }), inertia({ ssr: 'assets/app.tsx' }), react()],
 })
 ```
 
-Add `priv/hot` and `priv/static/build` to `.gitignore`. Then the entry
-file boots Inertia:
+Install `vite`, `@inertiajs/vite`, the framework's Vite plugin and its
+Inertia adapter (`@inertiajs/react`, `@inertiajs/vue3` or
+`@inertiajs/svelte`). Add `priv/hot`, `priv/static/build` and `priv/ssr`
+to `.gitignore`. The entry file boots Inertia, and `@inertiajs/vite` finds
+the pages under `Pages`:
 
 ```tsx
-// assets/app.tsx — React
-import { createInertiaApp } from '@inertiajs/react'
-import { createRoot } from 'react-dom/client'
+// assets/app.tsx
+import { createInertiaApp } from '@inertiajs/react' // or '@inertiajs/vue3' / '@inertiajs/svelte'
 
-createInertiaApp({
-  resolve: (name) => {
-    const pages = import.meta.glob('./Pages/**/*.tsx', { eager: true })
-    return pages[`./Pages/${name}.tsx`]
-  },
-  setup({ el, App, props }) {
-    createRoot(el).render(<App {...props} />)
-  },
-})
-```
-
-```ts
-// assets/app.ts — Vue
-import { createApp, h } from 'vue'
-import { createInertiaApp } from '@inertiajs/vue3'
-
-createInertiaApp({
-  resolve: (name) => {
-    const pages = import.meta.glob('./Pages/**/*.vue', { eager: true })
-    return pages[`./Pages/${name}.vue`]
-  },
-  setup({ el, App, props, plugin }) {
-    createApp({ render: () => h(App, props) }).use(plugin).mount(el)
-  },
-})
-```
-
-```ts
-// assets/app.ts — Svelte
-import { createInertiaApp } from '@inertiajs/svelte'
-import { mount } from 'svelte'
-
-createInertiaApp({
-  resolve: (name) => {
-    const pages = import.meta.glob('./Pages/**/*.svelte', { eager: true })
-    return pages[`./Pages/${name}.svelte`]
-  },
-  setup({ el, App, props }) {
-    mount(App, { target: el, props })
-  },
-})
+createInertiaApp({ pages: './Pages' })
 ```
 
 A page is an ordinary component that takes its props:
@@ -268,6 +236,67 @@ a release run `npx vite build`. Pages then load the hashed files named in
 the build's manifest, and the manifest's hash becomes the asset version, so
 open tabs reload when you deploy new assets.
 
+## Server-side rendering
+
+With server-side rendering the first visit arrives as finished HTML, so it
+shows before any JavaScript has loaded and search engines see the content.
+The browser then hydrates the page rather than rendering it again. Turn it
+on in the configuration:
+
+```gleam
+inertia.new(inertia.React, entry: "assets/app.tsx")
+|> inertia.ssr
+```
+
+In development there is nothing else to do: while `npx vite` runs, it
+renders the pages itself, and picks up changes to them like the browser
+does.
+
+For a release, build the renderer as well as the assets, and run it next
+to the app:
+
+```sh
+npx vite build && npx vite build --ssr
+node priv/ssr/app.js
+```
+
+It listens on `http://127.0.0.1:13714`, where `inertia.ssr` expects it.
+Run it somewhere else with `inertia.ssr_url(pages, "http://ssr:13714")`.
+Inertia's later visits are JSON and never touch it.
+
+If the renderer is down, fails on a page or takes more than five seconds,
+the app logs why and sends the page to be rendered in the browser, as it
+would without SSR. Nothing breaks, but the logs show it. A page that
+can only work in the browser, such as one built around a charting library
+that needs the DOM, can skip the renderer with `inertia.without_ssr`:
+
+```gleam
+inertia.page("Reports/Chart")
+|> inertia.prop("series", series_json)
+|> inertia.without_ssr
+|> inertia.respond(ctx)
+```
+
+To watch the renderer, give `howdy/health` the check
+`inertia.ssr_health_check`. It asks the renderer's `/health`, or the Vite
+dev server while it runs. Pages keep working when the renderer is down,
+so put the check on an endpoint of its own for your monitoring rather than
+on the `/up` your load balancer uses:
+
+```gleam
+howdy.new()
+|> howdy.health_check(health.new())
+|> howdy.health_check(
+  health.new()
+  |> health.at("/up/ssr")
+  |> health.check("ssr", inertia.ssr_health_check(pages)),
+)
+```
+
+Code that runs while a component renders must not touch `window` or
+`document`. Move it into `useEffect`, `onMounted` or `onMount`. The
+renderer's error names the component and the browser API involved.
+
 ## The document
 
 The default HTML document is a plain HTML5 page with the configured title.
@@ -284,6 +313,9 @@ as you would edit Laravel's `app.blade.php`:
 ```
 
 `root.head` loads the assets and `root.app` holds the page, so include both.
+With server-side rendering `root.head` also holds what the page put in its
+head, its `<title>` among them; the default layout then leaves out its own
+title, and yours should too.
 `root.title` is the configured title as plain text. The default layout
 escapes it, and yours should too if it may contain `<` or `&`.
 
@@ -304,6 +336,6 @@ let assert Ok(name) =
 
 ## What is not supported yet
 
-Server-side rendering, once props, infinite-scroll props, live props and
-Precognition are not supported yet. A partial reload that asks for a nested
+Once props, infinite-scroll props, live props and Precognition are not
+supported yet. A partial reload that asks for a nested
 prop such as `auth.user` gets the whole of `auth`.

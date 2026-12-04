@@ -1,4 +1,7 @@
+import gleam/bit_array
+import gleam/dynamic/decode
 import gleam/http/response
+import gleam/int
 import gleam/json
 import gleam/list
 import gleam/string
@@ -7,6 +10,7 @@ import howdy
 import howdy/content
 import howdy/controller
 import howdy/flash
+import howdy/health
 import howdy/inertia
 import howdy/problem
 import howdy/service
@@ -40,6 +44,9 @@ fn app(config: inertia.Inertia) -> howdy.App {
       inertia.render(ctx, "Users/Index", [
         #("users", json.array(["Ann", "</script>"], json.string)),
       ])
+    })
+    |> controller.get("/plain", fn(ctx) {
+      inertia.page("Plain") |> inertia.without_ssr |> inertia.respond(ctx)
     })
     |> controller.get("/dashboard", fn(ctx) {
       inertia.page("Dashboard")
@@ -455,4 +462,204 @@ pub fn custom_layout_test() {
     })
   let body = get("/users") |> testing.send(app(config)) |> testing.text
   assert string.starts_with(body, "<main data-title=\"Acme\"><script data-page")
+}
+
+// -- Server-side rendering ---------------------------------------------------
+
+/// A stand-in for Inertia's SSR server on a free port, answering `path` with
+/// `answer` applied to the posted page's component. Returns its URL.
+fn ssr_server(
+  path: String,
+  answer: fn(controller.Context, String) -> response.Response(content.Content),
+  run: fn(String) -> a,
+) -> a {
+  let assert Ok(started) =
+    howdy.new()
+    |> howdy.controller(
+      controller.new("/")
+      |> controller.post(path, fn(ctx) {
+        let assert Ok(bits) = controller.read_body(ctx, limit: 1_000_000)
+        let assert Ok(page) = bit_array.to_string(bits)
+        let assert Ok(component) =
+          json.parse(page, decode.at(["component"], decode.string))
+        answer(ctx, component)
+      }),
+    )
+    |> howdy.bind(to: "127.0.0.1")
+    |> howdy.listening(on: 0)
+    |> howdy.start
+  use <- testing.cleanup(after: fn() { howdy.stop(started.pid) })
+  run("http://127.0.0.1:" <> int.to_string(started.data.port))
+}
+
+fn rendered(ctx: controller.Context, component: String) {
+  controller.json(
+    ctx,
+    json.object([
+      #("head", json.array(["<title inertia>Rendered</title>"], json.string)),
+      #(
+        "body",
+        json.string(
+          "<script data-page=\"app\" type=\"application/json\">{}</script>"
+          <> "<div data-server-rendered=\"true\" id=\"app\"><h1>"
+          <> component
+          <> "</h1></div>",
+        ),
+      ),
+    ]),
+  )
+}
+
+pub fn ssr_renders_the_first_visit_test() {
+  use url <- ssr_server("/render", rendered)
+  let config = config() |> inertia.ssr_url(url <> "/")
+  let body = get("/users") |> testing.send(app(config)) |> testing.text
+
+  assert string.contains(
+    body,
+    "<div data-server-rendered=\"true\" id=\"app\"><h1>Users/Index</h1></div>",
+  )
+    as body
+  // The page's own title replaces the configured one.
+  assert string.contains(body, "<title inertia>Rendered</title>")
+  assert !string.contains(body, "<title>Acme</title>")
+  assert !string.contains(body, "<div id=\"app\"></div>")
+}
+
+pub fn ssr_leaves_inertia_visits_alone_test() {
+  use url <- ssr_server("/render", rendered)
+  let config = config() |> inertia.ssr_url(url)
+  let res = get("/users") |> visit |> testing.send(app(config))
+
+  assert response.get_header(res, "x-inertia") == Ok("true")
+  assert !string.contains(testing.text(res), "Rendered")
+}
+
+pub fn without_ssr_test() {
+  use url <- ssr_server("/render", rendered)
+  let config = config() |> inertia.ssr_url(url)
+  let body = get("/plain") |> testing.send(app(config)) |> testing.text
+
+  assert string.contains(body, "<div id=\"app\"></div>")
+  assert !string.contains(body, "data-server-rendered")
+}
+
+pub fn ssr_errors_fall_back_to_the_browser_test() {
+  use url <- ssr_server("/render", fn(ctx, _) {
+    controller.json(
+      ctx,
+      json.object([#("error", json.string("window is not defined"))]),
+    )
+    |> controller.with_status(500)
+  })
+  let config = config() |> inertia.ssr_url(url)
+  let body = get("/users") |> testing.send(app(config)) |> testing.text
+
+  assert string.contains(body, "<title>Acme</title>")
+  assert string.contains(
+    body,
+    "<script data-page=\"app\" type=\"application/json\">{\"component\":\"Users/Index\"",
+  )
+  assert string.contains(body, "<div id=\"app\"></div>")
+}
+
+pub fn unreachable_ssr_server_falls_back_test() {
+  let config = config() |> inertia.ssr_url("http://127.0.0.1:1")
+  let res = get("/users") |> testing.send(app(config))
+
+  assert res.status == 200
+  assert string.contains(testing.text(res), "<div id=\"app\"></div>")
+}
+
+pub fn ssr_uses_the_vite_dev_server_test() {
+  use url <- ssr_server("/__inertia_ssr", rendered)
+  let dir = fresh("ssr_dev")
+  let assert Ok(Nil) = simplifile.write(dir <> "/hot", url)
+  // The SSR server itself is not running: in development Vite renders.
+  let config =
+    config()
+    |> inertia.hot_file(dir <> "/hot")
+    |> inertia.ssr_url("http://127.0.0.1:1")
+  let body = get("/users") |> testing.send(app(config)) |> testing.text
+
+  assert string.contains(body, "<h1>Users/Index</h1>") as body
+  assert string.contains(body, url <> "/@vite/client")
+}
+
+pub fn vite_warming_up_falls_back_test() {
+  use url <- ssr_server("/__inertia_ssr", fn(ctx, _) {
+    controller.json(ctx, json.null())
+  })
+  let dir = fresh("ssr_warming")
+  let assert Ok(Nil) = simplifile.write(dir <> "/hot", url)
+  let config = config() |> inertia.hot_file(dir <> "/hot") |> inertia.ssr
+  let body = get("/users") |> testing.send(app(config)) |> testing.text
+
+  assert string.contains(body, "<div id=\"app\"></div>")
+}
+
+/// A server answering `GET path` with `status`. Returns its URL.
+fn get_server(path: String, status: Int, run: fn(String) -> a) -> a {
+  let assert Ok(started) =
+    howdy.new()
+    |> howdy.controller(
+      controller.new("/")
+      |> controller.get(path, fn(ctx) { controller.status(ctx, status) }),
+    )
+    |> howdy.bind(to: "127.0.0.1")
+    |> howdy.listening(on: 0)
+    |> howdy.start
+  use <- testing.cleanup(after: fn() { howdy.stop(started.pid) })
+  run("http://127.0.0.1:" <> int.to_string(started.data.port))
+}
+
+pub fn ssr_health_check_test() {
+  use url <- get_server("/health", 200)
+  let check = config() |> inertia.ssr_url(url) |> inertia.ssr_health_check
+  assert check() == Ok(Nil)
+}
+
+pub fn ssr_health_check_fails_test() {
+  use url <- get_server("/health", 503)
+  let check = config() |> inertia.ssr_url(url) |> inertia.ssr_health_check
+  assert check() == Error(url <> "/health answered 503")
+
+  let check =
+    config()
+    |> inertia.ssr_url("http://127.0.0.1:1")
+    |> inertia.ssr_health_check
+  let assert Error(reason) = check()
+  assert string.starts_with(reason, "cannot reach http://127.0.0.1:1/health")
+}
+
+pub fn ssr_health_check_passes_without_ssr_test() {
+  assert inertia.ssr_health_check(config())() == Ok(Nil)
+}
+
+pub fn ssr_health_check_uses_the_vite_dev_server_test() {
+  use url <- get_server("/@vite/client", 200)
+  let dir = fresh("ssr_health_dev")
+  let assert Ok(Nil) = simplifile.write(dir <> "/hot", url)
+  let check =
+    config()
+    |> inertia.hot_file(dir <> "/hot")
+    |> inertia.ssr_url("http://127.0.0.1:1")
+    |> inertia.ssr_health_check
+  assert check() == Ok(Nil)
+}
+
+pub fn ssr_health_endpoint_test() {
+  let pages = config() |> inertia.ssr_url("http://127.0.0.1:1")
+  let app =
+    app(pages)
+    |> howdy.health_check(health.new())
+    |> howdy.health_check(
+      health.new()
+      |> health.at("/up/ssr")
+      |> health.check("ssr", inertia.ssr_health_check(pages)),
+    )
+
+  // The app stays up while the renderer is down; the SSR endpoint says so.
+  assert { get("/up") |> testing.send(app) }.status == 200
+  assert { get("/up/ssr") |> testing.send(app) }.status == 503
 }

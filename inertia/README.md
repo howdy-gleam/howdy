@@ -62,5 +62,15 @@ The middleware handles the rest of the protocol: asset version checks,
 `303` redirects after `PUT`, `PATCH` and `DELETE`, and `Vary: X-Inertia`.
 It targets the Inertia v3 client.
 
-See the [guide](https://github.com/howdy-gleam/howdy/blob/v1.0.1/docs/inertia/overview.djot) for the Vite setup and the
-React, Vue and Svelte entry files.
+## Server-side rendering
+
+```gleam
+inertia.new(inertia.React, entry: "assets/app.tsx") |> inertia.ssr
+```
+
+While `vite` runs, it renders pages in development. For a release, run
+the renderer built by `vite build --ssr` next to the app. If it can't
+render a page, the page is rendered in the browser instead.
+
+See the [guide](https://github.com/howdy-gleam/howdy/blob/v1.0.1/docs/inertia/overview.djot) for the Vite setup, the
+entry file and running the renderer.
