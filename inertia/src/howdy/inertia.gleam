@@ -1,0 +1,963 @@
+//// Inertia pages: write controllers as usual and render React, Vue or
+//// Svelte page components instead of templates, without building an API.
+////
+//// Make the configuration once and add the middleware:
+////
+//// ```gleam
+//// import howdy/inertia
+////
+//// let pages =
+////   inertia.new(inertia.React, entry: "assets/app.tsx")
+////   |> inertia.title("Acme")
+////   |> inertia.flash(app_flash)
+////   |> inertia.share(fn(ctx) { [#("auth", current_user_json(ctx))] })
+////
+//// howdy.new()
+//// |> howdy.middleware(inertia.middleware(pages))
+//// |> howdy.controller(users())
+//// ```
+////
+//// Then render a page component from any handler:
+////
+//// ```gleam
+//// controller.get("/users/:id", fn(ctx) {
+////   inertia.render(ctx, "Users/Show", [#("user", user_json(user))])
+//// })
+//// ```
+////
+//// The first visit gets a full HTML document; every visit after that is a
+//// JSON request from the Inertia client, answered with the same call. The
+//// middleware takes care of the rest of the protocol: asset versions,
+//// `303` redirects and `Vary`.
+
+import gleam/dict
+import gleam/dynamic/decode
+import gleam/http
+import gleam/http/request.{type Request}
+import gleam/http/response.{type Response}
+import gleam/json.{type Json}
+import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/result
+import gleam/string
+import gleam/uri
+import howdy/content.{type Content}
+import howdy/context.{type Body}
+import howdy/controller.{type Context, type GuardedContext, type Middleware}
+import howdy/flash.{type Flash}
+import howdy/inertia/internal/vite
+import howdy/problem
+import howdy/validate.{type FieldError}
+
+// -- Configuration -----------------------------------------------------------
+
+/// The frontend framework the pages are written in. The Inertia protocol is
+/// the same for all three; the framework only changes the tags the page
+/// loads while `vite` is running, as React needs its refresh preamble.
+pub type Framework {
+  React
+  Vue
+  Svelte
+}
+
+/// The parts of the HTML document a layout puts together. `head` holds the
+/// tags that load the assets and `app` the element the page mounts on;
+/// both are HTML and go in as they are. `title` is text and needs escaping.
+pub type Root {
+  Root(title: String, head: String, app: String)
+}
+
+/// How an app renders its pages. Build with `new`.
+pub opaque type Inertia {
+  Inertia(
+    framework: Framework,
+    vite: vite.Config,
+    title: String,
+    layout: fn(Root) -> String,
+    share: List(fn(Context) -> List(#(String, Json))),
+    flash: Option(Flash),
+    messages: fn(Request(Body)) -> problem.Messages,
+    encrypt_history: Bool,
+    version: Option(String),
+  )
+}
+
+/// Pages written for `framework`, loaded from the Vite entry `entry`, such
+/// as `"assets/app.tsx"`, relative to the project root as in `vite.config`.
+///
+/// By default the build is read from `priv/static/build` and served at
+/// `/build`, and `priv/hot` tells that the dev server is running; see
+/// `build` and `hot_file`.
+pub fn new(framework: Framework, entry entry: String) -> Inertia {
+  Inertia(
+    framework:,
+    vite: vite.Config(
+      entry:,
+      react: framework == React,
+      build_directory: "priv/static/build",
+      build_url: "/build",
+      hot_file: "priv/hot",
+    ),
+    title: "",
+    layout: default_layout,
+    share: [],
+    flash: None,
+    messages: fn(_) { problem.english() },
+    encrypt_history: False,
+    version: None,
+  )
+}
+
+/// Where `vite build` writes the assets, and the URL they are served at.
+/// Serve the directory yourself, such as with `static.serve`.
+pub fn build(
+  config: Inertia,
+  directory directory: String,
+  at url: String,
+) -> Inertia {
+  let url = case string.ends_with(url, "/") {
+    True -> string.drop_end(url, 1)
+    False -> url
+  }
+  Inertia(
+    ..config,
+    vite: vite.Config(..config.vite, build_directory: directory, build_url: url),
+  )
+}
+
+/// The file the Vite plugin writes the dev server's URL to while it runs.
+/// While it exists, pages load their assets from the dev server, with hot
+/// module replacement, instead of from the build.
+pub fn hot_file(config: Inertia, path: String) -> Inertia {
+  Inertia(..config, vite: vite.Config(..config.vite, hot_file: path))
+}
+
+/// The document title until the page sets its own with Inertia's `Head`.
+pub fn title(config: Inertia, title: String) -> Inertia {
+  Inertia(..config, title:)
+}
+
+/// Replace the HTML document around the page, the `app.blade.php` of a
+/// Laravel app. The default is a plain HTML5 document with `lang="en"`.
+///
+/// ```gleam
+/// inertia.layout(pages, fn(root) {
+///   "<!doctype html><html lang=\"en\" class=\"h-full\"><head>"
+///   <> "<title>" <> root.title <> "</title>"
+///   <> root.head
+///   <> "</head><body class=\"h-full\">" <> root.app <> "</body></html>"
+/// })
+/// ```
+pub fn layout(config: Inertia, layout: fn(Root) -> String) -> Inertia {
+  Inertia(..config, layout:)
+}
+
+/// Props every page gets, such as the signed-in user. Called once for each
+/// page rendered, so keep it cheap. Call `share` again to add more; a page's
+/// own props win over shared ones with the same key.
+pub fn share(
+  config: Inertia,
+  props: fn(Context) -> List(#(String, Json)),
+) -> Inertia {
+  Inertia(..config, share: list.append(config.share, [props]))
+}
+
+/// Show `howdy/flash` messages on pages and keep validation errors across
+/// redirects, both in cookies signed by `flash`.
+///
+/// A page then gets the flash messages put on the redirect that led to it
+/// as Inertia flash data, `{"messages": [{"level": "success", "text": "..."}]}`,
+/// and the errors put with `with_errors` as its `errors` prop. Both show
+/// once.
+pub fn flash(config: Inertia, flash: Flash) -> Inertia {
+  Inertia(..config, flash: Some(flash))
+}
+
+/// How `with_errors` puts validation problems into words, such as in the
+/// request's language with `problem.translated`. English by default.
+pub fn error_messages(
+  config: Inertia,
+  messages: fn(Request(Body)) -> problem.Messages,
+) -> Inertia {
+  Inertia(..config, messages:)
+}
+
+/// Encrypt the browser history of every page, so pages are not readable
+/// from history after signing out. Clear it with `clear_history`.
+pub fn encrypt_history(config: Inertia) -> Inertia {
+  Inertia(..config, encrypt_history: True)
+}
+
+/// Use `version` as the asset version instead of a hash of the Vite
+/// manifest. When it changes, open pages reload in full on their next visit.
+pub fn version(config: Inertia, version: String) -> Inertia {
+  Inertia(..config, version: Some(version))
+}
+
+// -- Middleware --------------------------------------------------------------
+
+type State {
+  State(config: Inertia, share: fn() -> List(#(String, Json)))
+}
+
+/// The middleware that makes `render` work, and answers the parts of the
+/// Inertia protocol that are not a page:
+///
+/// - an Inertia visit made with old assets gets a `409` so the client
+///   reloads the page in full;
+/// - a `302` after a `PUT`, `PATCH` or `DELETE` becomes a `303`, so the
+///   browser follows it with a `GET`;
+/// - a redirect to a URL with a `#fragment` becomes a `409` the client can
+///   follow without losing the fragment;
+/// - every response gets `Vary: X-Inertia`.
+///
+/// Add it to the app, or to the controllers that render pages.
+pub fn middleware(config: Inertia) -> Middleware {
+  fn(ctx: Context, next) {
+    let req = ctx.request
+    let inertia = is_inertia(req)
+    let stale = case inertia && req.method == http.Get {
+      False -> Error(Nil)
+      True -> {
+        let version = current_version(config, vite.assets(config.vite))
+        let sent =
+          request.get_header(req, "x-inertia-version") |> result.unwrap("")
+        case sent == version {
+          True -> Error(Nil)
+          False -> Ok(version)
+        }
+      }
+    }
+    let res = case stale {
+      Ok(version) ->
+        response.new(409)
+        |> response.set_body(content.Empty)
+        |> response.set_header("x-inertia-location", url_of(req))
+        |> response.set_header("x-inertia-version", version)
+      Error(Nil) -> {
+        let share = fn() {
+          list.flat_map(config.share, fn(props) { props(ctx) })
+        }
+        let previous = put_state(State(config:, share:))
+        let res = next(ctx)
+        restore_state(previous)
+        case inertia {
+          True -> adjust_redirect(req, res)
+          False -> res
+        }
+      }
+    }
+    vary(res)
+  }
+}
+
+fn adjust_redirect(req: Request(Body), res: Response(Content)) {
+  case res.status, response.get_header(res, "location") {
+    301, Ok(location)
+    | 302, Ok(location)
+    | 303, Ok(location)
+    | 307, Ok(location)
+    | 308, Ok(location)
+    -> {
+      case string.contains(location, "#") && !is_prefetch(req) {
+        True ->
+          response.Response(
+            status: 409,
+            headers: list.filter(res.headers, fn(h) { h.0 != "location" }),
+            body: content.Empty,
+          )
+          |> response.set_header("x-inertia-redirect", location)
+        False ->
+          case res.status, req.method {
+            302, http.Put | 302, http.Patch | 302, http.Delete ->
+              response.Response(..res, status: 303)
+            302, http.Other("QUERY") -> response.Response(..res, status: 303)
+            _, _ -> res
+          }
+      }
+    }
+    _, _ -> res
+  }
+}
+
+fn vary(res: Response(Content)) -> Response(Content) {
+  case response.get_header(res, "vary") {
+    Error(Nil) -> response.set_header(res, "vary", "X-Inertia")
+    Ok(value) ->
+      case string.contains(string.lowercase(value), "x-inertia") {
+        True -> res
+        False -> response.set_header(res, "vary", value <> ", X-Inertia")
+      }
+  }
+}
+
+// -- Pages -------------------------------------------------------------------
+
+/// A page component and its props, built up with `prop` and the functions
+/// after it, then sent with `respond`. For a page with plain props only,
+/// `render` does it in one call.
+pub opaque type Page {
+  Page(
+    component: String,
+    props: List(Prop),
+    errors: List(#(String, String)),
+    encrypt_history: Option(Bool),
+    clear_history: Bool,
+  )
+}
+
+type Prop {
+  Prop(key: String, value: fn() -> Json, load: Load, merge: Merge)
+}
+
+type Load {
+  /// Sent on full visits, and on partial reloads that ask for it.
+  Eager
+  /// Sent only on partial reloads that ask for it.
+  Optional
+  /// Left out of full visits; the client asks for it straight after.
+  Deferred(group: String)
+  /// Sent with every response, whatever a partial reload asks for.
+  Always
+}
+
+type Merge {
+  Replace
+  Append
+  Prepend
+  DeepMerge
+}
+
+/// Render `component` with `props`, the equivalent of Laravel's
+/// `Inertia::render`. `component` is the page's path under the client's
+/// pages directory, such as `"Users/Show"`.
+///
+/// ```gleam
+/// inertia.render(ctx, "Users/Show", [#("user", user_json(user))])
+/// ```
+pub fn render(
+  ctx: GuardedContext(guarded),
+  component: String,
+  props: List(#(String, Json)),
+) -> Response(Content) {
+  list.fold(props, page(component), fn(page, pair) {
+    prop(page, pair.0, pair.1)
+  })
+  |> respond(ctx)
+}
+
+/// Start a page for `component`. Add props, then `respond`.
+///
+/// ```gleam
+/// inertia.page("Users/Index")
+/// |> inertia.prop("users", json.array(users, user_json))
+/// |> inertia.defer("stats", fn() { stats_json(load_stats()) })
+/// |> inertia.respond(ctx)
+/// ```
+pub fn page(component: String) -> Page {
+  Page(
+    component:,
+    props: [],
+    errors: [],
+    encrypt_history: None,
+    clear_history: False,
+  )
+}
+
+fn add(page: Page, key: String, value: fn() -> Json, load: Load, merge: Merge) {
+  Page(..page, props: [Prop(key:, value:, load:, merge:), ..page.props])
+}
+
+/// A prop. Adding a key twice keeps the last value.
+pub fn prop(page: Page, key: String, value: Json) -> Page {
+  add(page, key, fn() { value }, Eager, Replace)
+}
+
+/// A prop worked out only when it is sent, so a partial reload that asks for
+/// other props does not pay for it.
+pub fn computed(page: Page, key: String, value: fn() -> Json) -> Page {
+  add(page, key, value, Eager, Replace)
+}
+
+/// A prop sent only when a partial reload asks for it by name, such as
+/// `router.reload({ only: ["users"] })`; never on the first visit.
+pub fn optional(page: Page, key: String, value: fn() -> Json) -> Page {
+  add(page, key, value, Optional, Replace)
+}
+
+/// A prop left out of the first response so the page shows sooner. The
+/// client asks for it as soon as the page has loaded; show a placeholder
+/// with Inertia's `Deferred` component until then.
+pub fn defer(page: Page, key: String, value: fn() -> Json) -> Page {
+  add(page, key, value, Deferred("default"), Replace)
+}
+
+/// Like `defer`, but the props in each `group` are fetched in a request of
+/// their own, so a slow one does not hold up the rest.
+pub fn defer_in(
+  page: Page,
+  key: String,
+  group group: String,
+  value value: fn() -> Json,
+) -> Page {
+  add(page, key, value, Deferred(group), Replace)
+}
+
+/// A prop sent with every response, even partial reloads that do not ask
+/// for it.
+pub fn always(page: Page, key: String, value: Json) -> Page {
+  add(page, key, fn() { value }, Always, Replace)
+}
+
+/// A list prop that a partial reload appends to the one the page has,
+/// instead of replacing it: for "load more" and infinite scrolling.
+pub fn merge(page: Page, key: String, value: Json) -> Page {
+  add(page, key, fn() { value }, Eager, Append)
+}
+
+/// Like `merge`, but the new items go before the ones the page has.
+pub fn prepend(page: Page, key: String, value: Json) -> Page {
+  add(page, key, fn() { value }, Eager, Prepend)
+}
+
+/// An object prop that a partial reload merges into the one the page has,
+/// nested objects and lists included.
+pub fn deep_merge(page: Page, key: String, value: Json) -> Page {
+  add(page, key, fn() { value }, Eager, DeepMerge)
+}
+
+/// Validation errors to show on this page, by field. Usually errors arrive
+/// through a redirect, with `with_errors`; this is for answering a form post
+/// with the page directly.
+pub fn errors(page: Page, errors: List(#(String, String))) -> Page {
+  Page(..page, errors: list.append(page.errors, errors))
+}
+
+/// Encrypt this page's browser history, whatever the configuration says.
+pub fn encrypt(page: Page) -> Page {
+  Page(..page, encrypt_history: Some(True))
+}
+
+/// Clear the browser history the client has encrypted, such as on the page
+/// shown after signing out.
+pub fn clear_history(page: Page) -> Page {
+  Page(..page, clear_history: True)
+}
+
+/// Send the page: the HTML document on a first visit, the page as JSON to
+/// the Inertia client after that.
+pub fn respond(page: Page, ctx: GuardedContext(guarded)) -> Response(Content) {
+  let state = require_state("inertia.respond")
+  // A prefetch is not a visit: it must leave the flash for the real one.
+  case state.config.flash, is_prefetch(ctx.request) {
+    Some(flash), False -> {
+      use messages <- flash.take(ctx, flash)
+      use errors <- flash.take(ctx, errors_flash(flash))
+      send(page, ctx, state, messages, list.flat_map(errors, decode_errors))
+    }
+    _, _ -> send(page, ctx, state, [], [])
+  }
+}
+
+type Partial {
+  Partial(only: Option(List(String)), except: List(String))
+}
+
+/// One field's error, in the bag the form that sent it asked for.
+type StoredError {
+  StoredError(bag: Option(String), field: String, message: String)
+}
+
+fn send(
+  page: Page,
+  ctx: GuardedContext(guarded),
+  state: State,
+  messages: List(flash.Message),
+  stored: List(StoredError),
+) -> Response(Content) {
+  let config = state.config
+  let req = ctx.request
+  let inertia = is_inertia(req)
+  let assets = vite.assets(config.vite)
+
+  let partial = case inertia {
+    False -> None
+    True ->
+      case request.get_header(req, "x-inertia-partial-component") {
+        Ok(component) if component == page.component ->
+          Some(Partial(
+            only: list_header(req, "x-inertia-partial-data")
+              |> option.from_result,
+            except: list_header(req, "x-inertia-partial-except")
+              |> result.unwrap([]),
+          ))
+        _ -> None
+      }
+  }
+  let reset = list_header(req, "x-inertia-reset") |> result.unwrap([])
+
+  let shared = state.share()
+  let bag = request.get_header(req, "x-inertia-error-bag") |> option.from_result
+  let errors =
+    list.append(
+      stored,
+      list.map(page.errors, fn(error) { StoredError(bag, error.0, error.1) }),
+    )
+  let props =
+    list.flatten([
+      [
+        Prop(
+          key: "errors",
+          value: fn() { errors_json(errors) },
+          load: Always,
+          merge: Replace,
+        ),
+      ],
+      list.map(shared, fn(prop) {
+        Prop(key: prop.0, value: fn() { prop.1 }, load: Eager, merge: Replace)
+      }),
+      list.reverse(page.props),
+    ])
+    |> last_wins
+
+  let resolved = resolve(props, partial, reset)
+  let shared_keys = list.map(shared, fn(prop) { prop.0 }) |> list.unique
+
+  let encrypt = option.unwrap(page.encrypt_history, config.encrypt_history)
+  let page_json =
+    json.object(
+      list.flatten([
+        [
+          #("component", json.string(page.component)),
+          #("props", json.object(resolved.props)),
+          #("url", json.string(url_of(req))),
+          #("version", json.string(current_version(config, assets))),
+        ],
+        flag("encryptHistory", encrypt),
+        flag("clearHistory", page.clear_history),
+        keys("mergeProps", resolved.merge),
+        keys("prependProps", resolved.prepend),
+        keys("deepMergeProps", resolved.deep_merge),
+        keys("sharedProps", shared_keys),
+        case resolved.deferred {
+          [] -> []
+          groups -> [
+            #(
+              "deferredProps",
+              json.object(
+                list.map(groups, fn(group) {
+                  #(group.0, json.array(group.1, json.string))
+                }),
+              ),
+            ),
+          ]
+        },
+        case messages {
+          [] -> []
+          messages -> [#("flash", flash_json(messages))]
+        },
+      ]),
+    )
+
+  case inertia {
+    True ->
+      controller.json(ctx, page_json)
+      |> response.set_header("x-inertia", "true")
+    False -> {
+      let app =
+        "<script data-page=\"app\" type=\"application/json\">"
+        <> script_safe(json.to_string(page_json))
+        <> "</script>\n<div id=\"app\"></div>"
+      let head = vite.tags(config.vite, assets)
+      controller.html(
+        ctx,
+        config.layout(Root(title: config.title, head:, app:)),
+      )
+    }
+  }
+}
+
+type Resolved {
+  Resolved(
+    props: List(#(String, Json)),
+    merge: List(String),
+    prepend: List(String),
+    deep_merge: List(String),
+    deferred: List(#(String, List(String))),
+  )
+}
+
+fn resolve(
+  props: List(Prop),
+  partial: Option(Partial),
+  reset: List(String),
+) -> Resolved {
+  let empty =
+    Resolved(props: [], merge: [], prepend: [], deep_merge: [], deferred: [])
+  let resolved =
+    list.fold(props, empty, fn(acc, prop) {
+      let send = case prop.load, partial {
+        Always, _ -> True
+        Eager, None -> True
+        Optional, None | Deferred(_), None -> False
+        _, Some(partial) -> wanted(prop.key, partial)
+      }
+      case send, prop.load, partial {
+        True, _, _ -> {
+          let acc =
+            Resolved(..acc, props: [#(prop.key, prop.value()), ..acc.props])
+          case prop.merge, list.contains(reset, prop.key) {
+            _, True | Replace, _ -> acc
+            Append, False -> Resolved(..acc, merge: [prop.key, ..acc.merge])
+            Prepend, False ->
+              Resolved(..acc, prepend: [prop.key, ..acc.prepend])
+            DeepMerge, False ->
+              Resolved(..acc, deep_merge: [prop.key, ..acc.deep_merge])
+          }
+        }
+        False, Deferred(group), None ->
+          Resolved(..acc, deferred: add_to_group(acc.deferred, group, prop.key))
+        False, _, _ -> acc
+      }
+    })
+  Resolved(
+    props: list.reverse(resolved.props),
+    merge: list.reverse(resolved.merge),
+    prepend: list.reverse(resolved.prepend),
+    deep_merge: list.reverse(resolved.deep_merge),
+    deferred: list.reverse(resolved.deferred)
+      |> list.map(fn(group) { #(group.0, list.reverse(group.1)) }),
+  )
+}
+
+/// Whether a partial reload asks for `key`. `only` may name a nested prop,
+/// `auth.user`, which sends the whole of `auth`.
+fn wanted(key: String, partial: Partial) -> Bool {
+  let only = case partial.only {
+    None -> True
+    Some(paths) ->
+      list.any(paths, fn(path) {
+        path == key || string.starts_with(path, key <> ".")
+      })
+  }
+  only && !list.contains(partial.except, key)
+}
+
+fn add_to_group(
+  groups: List(#(String, List(String))),
+  group: String,
+  key: String,
+) -> List(#(String, List(String))) {
+  case list.key_find(groups, group) {
+    Ok(keys) -> list.key_set(groups, group, [key, ..keys])
+    Error(Nil) -> [#(group, [key]), ..groups]
+  }
+}
+
+/// Each key once, at its first position, with its last value.
+fn last_wins(props: List(Prop)) -> List(Prop) {
+  let latest =
+    list.fold(props, dict.new(), fn(latest, prop) {
+      dict.insert(latest, prop.key, prop)
+    })
+  let #(_, ordered) =
+    list.fold(props, #(dict.new(), []), fn(acc, prop) {
+      let #(seen, ordered) = acc
+      case dict.has_key(seen, prop.key), dict.get(latest, prop.key) {
+        False, Ok(prop) -> #(dict.insert(seen, prop.key, Nil), [prop, ..ordered])
+        _, _ -> acc
+      }
+    })
+  list.reverse(ordered)
+}
+
+fn flag(name: String, value: Bool) -> List(#(String, Json)) {
+  case value {
+    True -> [#(name, json.bool(True))]
+    False -> []
+  }
+}
+
+fn keys(name: String, keys: List(String)) -> List(#(String, Json)) {
+  case keys {
+    [] -> []
+    keys -> [#(name, json.array(keys, json.string))]
+  }
+}
+
+fn flash_json(messages: List(flash.Message)) -> Json {
+  json.object([
+    #(
+      "messages",
+      json.array(messages, fn(message) {
+        json.object([
+          #("level", json.string(level_name(message.level))),
+          #("text", json.string(message.text)),
+        ])
+      }),
+    ),
+  ])
+}
+
+fn level_name(level: flash.Level) -> String {
+  case level {
+    flash.Info -> "info"
+    flash.Success -> "success"
+    flash.Danger -> "danger"
+  }
+}
+
+/// The `errors` prop: the first message for each field, and the errors of a
+/// form that asked for an error bag under the bag's name.
+fn errors_json(errors: List(StoredError)) -> Json {
+  let fields = fn(errors: List(StoredError)) {
+    list.fold(errors, [], fn(acc, error) {
+      case list.key_find(acc, error.field) {
+        Ok(_) -> acc
+        Error(Nil) -> [#(error.field, json.string(error.message)), ..acc]
+      }
+    })
+    |> list.reverse
+  }
+  let bags =
+    list.filter_map(errors, fn(error) { option.to_result(error.bag, Nil) })
+    |> list.unique
+  json.object(list.append(
+    fields(list.filter(errors, fn(error) { error.bag == None })),
+    list.map(bags, fn(bag) {
+      #(
+        bag,
+        json.object(
+          fields(list.filter(errors, fn(error) { error.bag == Some(bag) })),
+        ),
+      )
+    }),
+  ))
+}
+
+fn default_layout(root: Root) -> String {
+  "<!doctype html>
+<html lang=\"en\">
+<head>
+<meta charset=\"utf-8\">
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+<title>" <> vite.attribute(root.title) <> "</title>
+" <> root.head <> "
+</head>
+<body>
+" <> root.app <> "
+</body>
+</html>
+"
+}
+
+/// JSON that cannot end the script element it sits in: `<` only appears
+/// inside strings, where `<` means the same.
+fn script_safe(json: String) -> String {
+  string.replace(json, "<", "\\u003c")
+}
+
+// -- Redirects ---------------------------------------------------------------
+
+/// Redirect to `url` in the app. After a `PUT`, `PATCH` or `DELETE` the
+/// middleware turns it into the `303` Inertia needs.
+///
+/// ```gleam
+/// inertia.redirect(ctx, to: "/users")
+/// |> flash.put(app_flash, flash.Success, "User created")
+/// ```
+pub fn redirect(
+  _ctx: GuardedContext(guarded),
+  to url: String,
+) -> Response(Content) {
+  response.new(302)
+  |> response.set_header("location", url)
+  |> response.set_body(content.Empty)
+}
+
+/// Redirect to the page the request came from, as Laravel's `back()`, or
+/// to `/` when the browser did not say. Only the path and query are kept,
+/// so this never leaves the app.
+pub fn back(ctx: GuardedContext(guarded)) -> Response(Content) {
+  let to =
+    request.get_header(ctx.request, "referer")
+    |> result.try(uri.parse)
+    |> result.map(fn(referer) {
+      let path = case referer.path {
+        "/" <> rest ->
+          case string.starts_with(rest, "/") {
+            True -> "/"
+            False -> "/" <> rest
+          }
+        _ -> "/"
+      }
+      case referer.query {
+        Some(query) -> path <> "?" <> query
+        None -> path
+      }
+    })
+    |> result.unwrap("/")
+  redirect(ctx, to:)
+}
+
+/// Send the browser to `url` with a full page load, such as to another site
+/// or a page of the app that is not an Inertia page. Inertia's client
+/// would otherwise try to load it as a page.
+pub fn location(
+  ctx: GuardedContext(guarded),
+  url: String,
+) -> Response(Content) {
+  case is_inertia(ctx.request) {
+    True ->
+      response.new(409)
+      |> response.set_header("x-inertia-location", url)
+      |> response.set_body(content.Empty)
+    False -> redirect(ctx, to: url)
+  }
+}
+
+/// Keep validation errors for the page the response redirects to, which
+/// gets them as its `errors` prop: Laravel's `back()->withErrors($errors)`.
+/// The first error for each field is kept. Needs `flash` in the
+/// configuration.
+///
+/// ```gleam
+/// case signup(fields) {
+///   Ok(signup) -> ...
+///   Error(errors) -> inertia.back(ctx) |> inertia.with_errors(ctx, errors)
+/// }
+/// ```
+///
+/// A form that names an error bag, `useForm(...).post(url, { errorBag:
+/// "signup" })`, gets its errors under that name.
+pub fn with_errors(
+  res: Response(Content),
+  ctx: GuardedContext(guarded),
+  errors: List(FieldError),
+) -> Response(Content) {
+  let state = require_state("inertia.with_errors")
+  let messages = state.config.messages(ctx.request)
+  put_errors(
+    res,
+    ctx,
+    state,
+    list.map(errors, fn(error) {
+      #(error.field, problem.message(error.problem, messages))
+    }),
+  )
+}
+
+/// Keep one error, already in words, for the page the response redirects
+/// to, such as `"These credentials do not match our records."`.
+pub fn with_error(
+  res: Response(Content),
+  ctx: GuardedContext(guarded),
+  field field: String,
+  message message: String,
+) -> Response(Content) {
+  put_errors(res, ctx, require_state("inertia.with_error"), [#(field, message)])
+}
+
+fn put_errors(
+  res: Response(Content),
+  ctx: GuardedContext(guarded),
+  state: State,
+  errors: List(#(String, String)),
+) -> Response(Content) {
+  let flash = case state.config.flash {
+    Some(flash) -> flash
+    None ->
+      panic as "howdy/inertia: errors need inertia.flash in the configuration to survive the redirect"
+  }
+  let bag = request.get_header(ctx.request, "x-inertia-error-bag")
+  let stored =
+    json.object([
+      #("bag", case bag {
+        Ok(bag) -> json.string(bag)
+        Error(Nil) -> json.null()
+      }),
+      #(
+        "errors",
+        json.array(errors, fn(error) {
+          json.preprocessed_array([json.string(error.0), json.string(error.1)])
+        }),
+      ),
+    ])
+    |> json.to_string
+  flash.put(res, errors_flash(flash), flash.Danger, stored)
+}
+
+fn decode_errors(message: flash.Message) -> List(StoredError) {
+  let decoder = {
+    use bag <- decode.field("bag", decode.optional(decode.string))
+    use errors <- decode.field(
+      "errors",
+      decode.list(decode.list(decode.string)),
+    )
+    decode.success(
+      list.filter_map(errors, fn(pair) {
+        case pair {
+          [field, message] -> Ok(StoredError(bag:, field:, message:))
+          _ -> Error(Nil)
+        }
+      }),
+    )
+  }
+  json.parse(message.text, decoder) |> result.unwrap([])
+}
+
+fn errors_flash(flash: Flash) -> Flash {
+  flash.cookie_name(flash, "howdy_inertia_errors")
+}
+
+// -- Helpers -----------------------------------------------------------------
+
+fn is_inertia(req: Request(body)) -> Bool {
+  request.get_header(req, "x-inertia") == Ok("true")
+}
+
+fn is_prefetch(req: Request(body)) -> Bool {
+  request.get_header(req, "purpose") == Ok("prefetch")
+}
+
+fn list_header(req: Request(body), name: String) -> Result(List(String), Nil) {
+  use value <- result.map(request.get_header(req, name))
+  string.split(value, ",")
+  |> list.map(string.trim)
+  |> list.filter(fn(key) { key != "" })
+}
+
+fn url_of(req: Request(body)) -> String {
+  case req.query {
+    Some(query) -> req.path <> "?" <> query
+    None -> req.path
+  }
+}
+
+fn current_version(config: Inertia, assets: vite.Assets) -> String {
+  case config.version {
+    Some(version) -> version
+    None -> vite.version(assets)
+  }
+}
+
+fn require_state(caller: String) -> State {
+  case get_state() {
+    Ok(state) -> state
+    Error(Nil) ->
+      panic as {
+        "howdy/inertia: "
+        <> caller
+        <> " needs inertia.middleware on the app or controller"
+      }
+  }
+}
+
+@external(erlang, "howdy_inertia_ffi", "put_state")
+fn put_state(state: State) -> Result(State, Nil)
+
+@external(erlang, "howdy_inertia_ffi", "get_state")
+fn get_state() -> Result(State, Nil)
+
+@external(erlang, "howdy_inertia_ffi", "restore_state")
+fn restore_state(previous: Result(State, Nil)) -> Nil

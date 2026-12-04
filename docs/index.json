@@ -286,6 +286,17 @@
       ]
     },
     {
+      "slug": "inertia",
+      "title": "Inertia",
+      "docs": [
+        {
+          "slug": "overview",
+          "title": "Inertia",
+          "description": "Build the frontend in React, Vue or Svelte with Inertia.js while routing, controllers and validation stay in Gleam, the way Laravel apps do."
+        }
+      ]
+    },
+    {
       "slug": "i18n",
       "title": "Internationalisation",
       "docs": [

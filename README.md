@@ -643,6 +643,18 @@ embedded in each page by default, served as one file in development with
 `ui.stylesheet`, or written to a minified static file for publishing with
 `howdy/ui/export`. See `examples/live` for a working page.
 
+### Inertia
+
+[`howdy_inertia`](https://github.com/howdy-gleam/howdy/blob/v1.0.1/inertia/README.md) renders React, Vue or Svelte page components
+with [Inertia.js](https://inertiajs.com), as Laravel apps do: routing,
+controllers and validation stay in Gleam, and there is no API to build.
+
+```gleam
+howdy.new() |> howdy.middleware(inertia.middleware(pages))
+
+inertia.render(ctx, "Users/Show", [#("user", user_json(user))])
+```
+
 ### Rich text
 
 `howdy/ui/rich_text` is an editor for formatted writing, with mentions and
@@ -986,6 +998,7 @@ The core package reserves `howdy/auth`, every `howdy/auth/*` module and
 `howdy_notifications`,
 `howdy/jobs` and every `howdy/jobs/*` module for `howdy_jobs`,
 `howdy/cache` and every `howdy/cache/*` module for `howdy_cache`,
+`howdy/inertia` and every `howdy/inertia/*` module for `howdy_inertia`,
 `howdy/openapi` and every `howdy/openapi/*` module for `howdy_openapi`,
 `howdy/telemetry` and every `howdy/telemetry/*` module for `howdy_telemetry`,
 `howdy/ui` and every `howdy/ui/*` module for `howdy_ui`, `howdy/i18n` and

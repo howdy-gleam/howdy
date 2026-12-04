@@ -1,0 +1,309 @@
+# Inertia
+
+`howdy_inertia` lets you build the frontend in React, Vue or Svelte while
+routing, controllers, validation and sessions stay in Gleam. It is the
+server side of [Inertia.js](https://inertiajs.com), the same thing
+Laravel's `inertia-laravel` does. A handler renders a page component with
+props, the way it would render a template:
+
+```gleam
+controller.get("/users/:id", fn(ctx) {
+  inertia.render(ctx, "Users/Show", [#("user", user_json(user))])
+})
+```
+
+You don't build an API or a client-side router. The first visit gets a
+full HTML page, and the Inertia client turns every later link and form into
+a JSON request that the same handler answers.
+
+Add it to your project:
+
+```sh
+gleam add howdy_inertia@1
+```
+
+## Set it up
+
+Make the configuration once in `main` and add the middleware:
+
+```gleam
+import howdy
+import howdy/flash
+import howdy/inertia
+import howdy/static
+
+pub fn main() {
+  let assert Ok(secret) = env.get("SECRET_KEY_BASE")
+  let app_flash = flash.new(secret:)
+
+  let pages =
+    inertia.new(inertia.React, entry: "assets/app.tsx")
+    |> inertia.title("Acme")
+    |> inertia.flash(app_flash)
+
+  howdy.new()
+  |> howdy.middleware(inertia.middleware(pages))
+  |> howdy.controller(static.serve(at: "/build", from: "priv/static/build"))
+  |> howdy.controller(users())
+  |> howdy.start
+}
+```
+
+The middleware is the counterpart of Laravel's `HandleInertiaRequests`.
+`inertia.render` reads its configuration from it, and it also handles the
+parts of the protocol that aren't a page:
+
+- an Inertia visit from a tab running old assets gets a `409`, so the
+  client reloads the page in full;
+- a `302` after a `PUT`, `PATCH` or `DELETE` becomes a `303`;
+- a redirect to a `#fragment` keeps the fragment;
+- every response varies on `X-Inertia`.
+
+Pass `inertia.Vue` or `inertia.Svelte` for those frameworks. The protocol
+is the same for all three; React only adds the refresh preamble its dev
+server needs.
+
+## Pages
+
+`render` takes the component's path under the client's `Pages` directory
+and its props:
+
+```gleam
+inertia.render(ctx, "Users/Index", [
+  #("users", json.array(users, user_json)),
+  #("filter", json.string(filter)),
+])
+```
+
+Props are `Json`. Write encoders for your types the way you would for a JSON
+API. The language server's "Generate to-JSON function" code action writes
+them for you. Choose deliberately what goes in: every prop ends up in the
+page source, so a `password_hash` on a record shouldn't.
+
+For more than plain props, build the page and `respond`:
+
+```gleam
+inertia.page("Dashboard")
+|> inertia.prop("projects", projects_json)
+|> inertia.defer("stats", fn() { stats_json(load_stats(db)) })
+|> inertia.respond(ctx)
+```
+
+| Function | Laravel | Sent |
+| --- | --- | --- |
+| `prop` | a value | always on a full visit; on partial reloads when asked for |
+| `computed` | a closure | like `prop`, but only worked out when sent |
+| `optional` | `Inertia::optional` | only when a partial reload asks for it |
+| `defer`, `defer_in` | `Inertia::defer` | straight after the page loads, in a request of its own |
+| `always` | `Inertia::always` | with every response, whatever was asked for |
+| `merge`, `prepend`, `deep_merge` | `Inertia::merge` and friends | added to what the page has on a partial reload, for "load more" lists |
+
+Partial reloads, such as `router.reload({ only: ["users"] })`, only run the
+`computed`, `optional` and deferred functions for the props they ask for.
+
+`inertia.encrypt` and `inertia.clear_history` set the history flags for one
+page, and `inertia.encrypt_history` sets them for every page.
+
+## Shared props
+
+Props every page gets, such as the signed-in user, come from `share`:
+
+```gleam
+inertia.new(inertia.React, entry: "assets/app.tsx")
+|> inertia.share(fn(ctx) {
+  [#("auth", json.object([#("user", current_user_json(ctx))]))]
+})
+```
+
+The function runs for each page rendered. A page's own prop with the same
+key wins.
+
+## Forms and validation
+
+Post forms with Inertia's `useForm` or `<Form>`, validate with `howdy/form`
+and `howdy/validate` as usual, and send the browser back with the errors,
+the way Laravel's `back()->withErrors()` does:
+
+```gleam
+controller.post("/users", fn(ctx) {
+  use fields <- form.read(ctx)
+  case new_user(fields) {
+    Ok(user) -> {
+      create_user(db, user)
+      inertia.redirect(ctx, to: "/users")
+      |> flash.put(app_flash, flash.Success, "User created")
+    }
+    Error(errors) -> inertia.back(ctx) |> inertia.with_errors(ctx, errors)
+  }
+})
+```
+
+The page the browser lands on gets the errors as its `errors` prop, the
+first one for each field, which `useForm` shows as `form.errors.email`.
+Errors for a form posted with `errorBag: "signup"` arrive under
+`errors.signup`. `inertia.with_error(res, ctx, field: "email", message:
+...)` adds one already in words, for errors the validator doesn't know
+about, such as a wrong password.
+
+Errors and flash messages travel in cookies signed with the `Flash` passed
+to `inertia.flash`, and are shown once. Errors are in English unless
+`inertia.error_messages` says otherwise:
+
+```gleam
+|> inertia.error_messages(fn(request) {
+  problem.translated(locale.detect_request(request, dict.new(), negotiator))
+})
+```
+
+Flash messages put with `flash.put` reach the page as Inertia flash data.
+Read them with `usePage().flash.messages`, a list of `{ level, text }`.
+
+## Redirects
+
+- `inertia.redirect(ctx, to: "/users")` redirects within the app.
+- `inertia.back(ctx)` returns to the page the request came from. Only its
+  path is used, so it never leaves the app.
+- `inertia.location(ctx, url)` makes a full page load. Use it for other
+  sites, such as a payment page, and for pages of the app that aren't
+  Inertia pages.
+
+## The frontend
+
+The Gleam side only needs to know where Vite builds to and whether its
+dev server is running. Add this small plugin to `vite.config.js`. It
+builds into `priv/static/build` with a manifest, and writes the dev
+server's address to `priv/hot` while `vite` runs:
+
+```js
+// vite.config.js
+import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react' // or vue() / svelte()
+import fs from 'node:fs'
+
+function howdy({ input, hotFile = 'priv/hot', outDir = 'priv/static/build', base = '/build/', port = 5173 }) {
+  return {
+    name: 'howdy',
+    config: (_, { command }) => ({
+      base: command === 'build' ? base : '/',
+      server: { port, strictPort: true, origin: `http://localhost:${port}` },
+      build: { manifest: true, outDir, emptyOutDir: true, rollupOptions: { input } },
+    }),
+    configureServer(server) {
+      server.httpServer?.once('listening', () => fs.writeFileSync(hotFile, `http://localhost:${port}`))
+      process.on('exit', () => fs.rmSync(hotFile, { force: true }))
+      process.on('SIGINT', () => process.exit())
+      process.on('SIGTERM', () => process.exit())
+    },
+  }
+}
+
+export default defineConfig({
+  plugins: [howdy({ input: 'assets/app.tsx' }), react()],
+})
+```
+
+Add `priv/hot` and `priv/static/build` to `.gitignore`. Then the entry
+file boots Inertia:
+
+```tsx
+// assets/app.tsx — React
+import { createInertiaApp } from '@inertiajs/react'
+import { createRoot } from 'react-dom/client'
+
+createInertiaApp({
+  resolve: (name) => {
+    const pages = import.meta.glob('./Pages/**/*.tsx', { eager: true })
+    return pages[`./Pages/${name}.tsx`]
+  },
+  setup({ el, App, props }) {
+    createRoot(el).render(<App {...props} />)
+  },
+})
+```
+
+```ts
+// assets/app.ts — Vue
+import { createApp, h } from 'vue'
+import { createInertiaApp } from '@inertiajs/vue3'
+
+createInertiaApp({
+  resolve: (name) => {
+    const pages = import.meta.glob('./Pages/**/*.vue', { eager: true })
+    return pages[`./Pages/${name}.vue`]
+  },
+  setup({ el, App, props, plugin }) {
+    createApp({ render: () => h(App, props) }).use(plugin).mount(el)
+  },
+})
+```
+
+```ts
+// assets/app.ts — Svelte
+import { createInertiaApp } from '@inertiajs/svelte'
+import { mount } from 'svelte'
+
+createInertiaApp({
+  resolve: (name) => {
+    const pages = import.meta.glob('./Pages/**/*.svelte', { eager: true })
+    return pages[`./Pages/${name}.svelte`]
+  },
+  setup({ el, App, props }) {
+    mount(App, { target: el, props })
+  },
+})
+```
+
+A page is an ordinary component that takes its props:
+
+```tsx
+// assets/Pages/Users/Show.tsx
+export default function Show({ user }: { user: { name: string } }) {
+  return <h1>{user.name}</h1>
+}
+```
+
+In development run `npx vite` next to the app. Pages load from the dev
+server with hot module replacement, and stop doing so when it stops. For
+a release run `npx vite build`. Pages then load the hashed files named in
+the build's manifest, and the manifest's hash becomes the asset version, so
+open tabs reload when you deploy new assets.
+
+## The document
+
+The default HTML document is a plain HTML5 page with the configured title.
+To change it, such as to add a font or classes on `<body>`, give a layout,
+as you would edit Laravel's `app.blade.php`:
+
+```gleam
+|> inertia.layout(fn(root) {
+  "<!doctype html><html lang=\"en\" class=\"h-full\"><head>"
+  <> "<meta charset=\"utf-8\"><title>" <> root.title <> "</title>"
+  <> root.head
+  <> "</head><body class=\"h-full\">" <> root.app <> "</body></html>"
+})
+```
+
+`root.head` loads the assets and `root.app` holds the page, so include both.
+`root.title` is the configured title as plain text. The default layout
+escapes it, and yours should too if it may contain `<` or `&`.
+
+## Testing
+
+Test handlers with `howdy/testing` like any other route. Send the
+`x-inertia: true` header to get the page object as JSON:
+
+```gleam
+let res =
+  testing.get("/users/1")
+  |> testing.header("x-inertia", "true")
+  |> testing.send(app)
+
+let assert Ok(name) =
+  testing.json(res, decode.at(["props", "user", "name"], decode.string))
+```
+
+## What is not supported yet
+
+Server-side rendering, once props, infinite-scroll props, live props and
+Precognition are not supported yet. A partial reload that asks for a nested
+prop such as `auth.user` gets the whole of `auth`.

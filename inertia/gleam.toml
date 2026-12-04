@@ -1,0 +1,20 @@
+name = "howdy_inertia"
+version = "1.0.0"
+gleam = ">= 1.18.0"
+description = "Inertia.js pages for howdy: build React, Vue or Svelte apps with server-side routing and controllers"
+licences = ["Apache-2.0"]
+repository = { type = "github", user = "howdy-gleam", repo = "howdy", path = "inertia", tag-prefix = "howdy_inertia-" }
+links = [{ title = "Website", href = "https://tryhowdy.dev" }]
+internal_modules = ["howdy/inertia/internal/*"]
+target = "erlang"
+
+[dependencies]
+gleam_stdlib = ">= 1.0.0 and < 2.0.0"
+gleam_http = ">= 4.4.0 and < 5.0.0"
+gleam_json = ">= 3.1.0 and < 4.0.0"
+logging = ">= 1.5.0 and < 2.0.0"
+simplifile = ">= 2.7.0 and < 3.0.0"
+howdy = { path = ".." }
+
+[dev_dependencies]
+gleeunit = ">= 1.0.0 and < 2.0.0"
