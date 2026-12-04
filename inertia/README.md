@@ -44,6 +44,10 @@ inertia.page("Dashboard")
 |> inertia.respond(ctx)
 ```
 
+Once props (`once`, `share_once`), infinite scroll (`scroll`) and live
+props over a howdy WebSocket (`live`, with `howdy/inertia/live`) work the
+same way.
+
 ## Forms
 
 ```gleam

@@ -4,6 +4,7 @@ import gleam/http/response
 import gleam/int
 import gleam/json
 import gleam/list
+import gleam/option.{None, Some}
 import gleam/string
 import gleeunit
 import howdy
@@ -12,9 +13,11 @@ import howdy/controller
 import howdy/flash
 import howdy/health
 import howdy/inertia
+import howdy/inertia/live
 import howdy/problem
 import howdy/service
 import howdy/testing
+import howdy/websocket/channel
 import simplifile
 
 pub fn main() {
@@ -44,6 +47,52 @@ fn app(config: inertia.Inertia) -> howdy.App {
       inertia.render(ctx, "Users/Index", [
         #("users", json.array(["Ann", "</script>"], json.string)),
       ])
+    })
+    |> controller.get("/plans", fn(ctx) {
+      inertia.page("Plans")
+      |> inertia.once("plans", fn() { json.array(["free", "pro"], json.string) })
+      |> inertia.once_for("rates", seconds: 60, value: fn() { json.int(5) })
+      |> inertia.respond(ctx)
+    })
+    |> controller.get("/feed", fn(ctx) {
+      inertia.page("Feed")
+      |> inertia.scroll(
+        "posts",
+        json.array([1, 2], json.int),
+        inertia.page_numbers(current: 2, last: 3),
+      )
+      |> inertia.scroll(
+        "comments",
+        json.array([], json.int),
+        inertia.cursors(current: None, previous: None, next: Some("c9"))
+          |> inertia.page_name("comments"),
+      )
+      |> inertia.respond(ctx)
+    })
+    |> controller.get("/orders/1", fn(ctx) {
+      inertia.page("Orders/Show")
+      |> inertia.prop("order", json.string("paid"))
+      |> inertia.defer("history", fn() { json.array([], json.int) })
+      |> inertia.live("order", on: [
+        live.on(live.private("orders.1"), ["OrderUpdated", "OrderShipped"]),
+        live.on(live.public("stats"), ["Tick"]),
+      ])
+      |> inertia.live("history", on: [
+        live.on(live.private("orders.1"), ["OrderUpdated"]),
+      ])
+      |> inertia.live_throttle("order", 5000)
+      |> inertia.respond(ctx)
+    })
+    |> controller.post("/orders/1", fn(ctx) {
+      live.broadcast_to_others(ctx, live.private("orders.1"), "OrderUpdated", [
+        #("order", json.string("shipped")),
+      ])
+      controller.status(ctx, 204)
+    })
+    |> controller.get("/live", fn(ctx) {
+      live.socket(ctx, authorize: fn(channel) {
+        live.name(channel) == "orders.1"
+      })
     })
     |> controller.get("/plain", fn(ctx) {
       inertia.page("Plain") |> inertia.without_ssr |> inertia.respond(ctx)
@@ -662,4 +711,287 @@ pub fn ssr_health_endpoint_test() {
   // The app stays up while the renderer is down; the SSR endpoint says so.
   assert { get("/up") |> testing.send(app) }.status == 200
   assert { get("/up/ssr") |> testing.send(app) }.status == 503
+}
+
+// -- Once props --------------------------------------------------------------
+
+pub fn once_props_test() {
+  let res = get("/plans") |> visit |> testing.send(app(config()))
+  let body = testing.text(res)
+
+  assert string.contains(
+    body,
+    "\"props\":{\"errors\":{},\"plans\":[\"free\",\"pro\"],\"rates\":5}",
+  )
+    as body
+  assert string.contains(
+    body,
+    "\"onceProps\":{\"plans\":{\"prop\":\"plans\",\"expiresAt\":null},\"rates\":{\"prop\":\"rates\",\"expiresAt\":",
+  )
+    as body
+}
+
+pub fn once_props_the_browser_has_are_not_sent_test() {
+  let res =
+    get("/plans")
+    |> visit
+    |> testing.header("x-inertia-except-once-props", "plans")
+    |> testing.send(app(config()))
+  let body = testing.text(res)
+
+  assert string.contains(body, "\"props\":{\"errors\":{},\"rates\":5}") as body
+  // The browser keeps its copy because the metadata still comes.
+  assert string.contains(
+    body,
+    "\"plans\":{\"prop\":\"plans\",\"expiresAt\":null}",
+  )
+
+  // A first visit is not an Inertia visit, so it always sends them.
+  let html =
+    get("/plans")
+    |> testing.header("x-inertia-except-once-props", "plans")
+    |> testing.send(app(config()))
+    |> testing.text
+  assert string.contains(html, "\"plans\":[\"free\",\"pro\"]")
+}
+
+pub fn once_props_asked_for_by_name_are_sent_test() {
+  let res =
+    get("/plans")
+    |> visit
+    |> testing.header("x-inertia-except-once-props", "plans")
+    |> testing.header("x-inertia-partial-component", "Plans")
+    |> testing.header("x-inertia-partial-data", "plans")
+    |> testing.send(app(config()))
+
+  assert string.contains(
+    testing.text(res),
+    "\"props\":{\"errors\":{},\"plans\":[\"free\",\"pro\"]}",
+  )
+}
+
+pub fn once_for_expires_test() {
+  let res = get("/plans") |> visit |> testing.send(app(config()))
+  let assert Ok(expires) =
+    testing.json(
+      res,
+      decode.at(["onceProps", "rates", "expiresAt"], decode.int),
+    )
+  let now = now_ms()
+  assert expires > now + 55_000 && expires <= now + 60_000
+}
+
+@external(erlang, "howdy_inertia_ffi", "now_ms")
+fn now_ms() -> Int
+
+pub fn share_once_test() {
+  let config =
+    config()
+    |> inertia.share_once("countries", fn(_ctx) {
+      json.array(["NZ"], json.string)
+    })
+  let res =
+    get("/users")
+    |> visit
+    |> testing.header("x-inertia-except-once-props", "countries")
+    |> testing.send(app(config))
+  let body = testing.text(res)
+
+  assert !string.contains(body, "\"countries\":[")
+  assert string.contains(
+    body,
+    "\"onceProps\":{\"countries\":{\"prop\":\"countries\",\"expiresAt\":null}}",
+  )
+  assert string.contains(body, "\"sharedProps\":[\"countries\"]")
+}
+
+// -- Infinite scroll ---------------------------------------------------------
+
+pub fn scroll_props_test() {
+  let body =
+    get("/feed") |> visit |> testing.send(app(config())) |> testing.text
+
+  assert string.contains(
+    body,
+    "\"props\":{\"errors\":{},\"posts\":{\"data\":[1,2]},\"comments\":{\"data\":[]}}",
+  )
+    as body
+  assert string.contains(
+    body,
+    "\"mergeProps\":[\"posts.data\",\"comments.data\"]",
+  )
+  assert string.contains(
+    body,
+    "\"scrollProps\":{\"posts\":{\"pageName\":\"page\",\"previousPage\":1,\"nextPage\":3,\"currentPage\":2,\"reset\":false},\"comments\":{\"pageName\":\"comments\",\"previousPage\":null,\"nextPage\":\"c9\",\"currentPage\":null,\"reset\":false}}",
+  )
+    as body
+}
+
+pub fn scroll_props_loading_backwards_prepend_test() {
+  let body =
+    get("/feed?page=1")
+    |> visit
+    |> testing.header("x-inertia-partial-component", "Feed")
+    |> testing.header("x-inertia-partial-data", "posts")
+    |> testing.header("x-inertia-infinite-scroll-merge-intent", "prepend")
+    |> testing.send(app(config()))
+    |> testing.text
+
+  assert string.contains(body, "\"prependProps\":[\"posts.data\"]") as body
+  assert !string.contains(body, "mergeProps")
+  assert !string.contains(body, "\"comments\"")
+}
+
+pub fn scroll_props_reset_test() {
+  let body =
+    get("/feed")
+    |> visit
+    |> testing.header("x-inertia-partial-component", "Feed")
+    |> testing.header("x-inertia-partial-data", "posts")
+    |> testing.header("x-inertia-reset", "posts")
+    |> testing.send(app(config()))
+    |> testing.text
+
+  assert !string.contains(body, "mergeProps") as body
+  assert string.contains(body, "\"reset\":true")
+}
+
+// -- Live props --------------------------------------------------------------
+
+pub fn live_props_test() {
+  let body =
+    get("/orders/1") |> visit |> testing.send(app(config())) |> testing.text
+
+  // Listed even for the deferred prop, which is not in this response.
+  assert string.contains(
+    body,
+    "\"liveProps\":{\"order\":{\"listeners\":[{\"channel\":{\"name\":\"orders.1\",\"type\":\"private\"},\"events\":[\"OrderUpdated\",\"OrderShipped\"]},{\"channel\":{\"name\":\"stats\",\"type\":\"public\"},\"events\":[\"Tick\"]}],\"throttle\":5000},\"history\":{\"listeners\":[{\"channel\":{\"name\":\"orders.1\",\"type\":\"private\"},\"events\":[\"OrderUpdated\"]}]}}",
+  )
+    as body
+}
+
+pub fn live_props_in_partial_reloads_test() {
+  let body =
+    get("/orders/1")
+    |> visit
+    |> testing.header("x-inertia-partial-component", "Orders/Show")
+    |> testing.header("x-inertia-partial-data", "history")
+    |> testing.send(app(config()))
+    |> testing.text
+
+  assert string.contains(body, "\"liveProps\":{\"history\":") as body
+  assert !string.contains(body, "\"order\":{\"listeners\"")
+}
+
+// -- The live socket ---------------------------------------------------------
+
+type Socket
+
+@external(erlang, "howdy_inertia_test_ffi", "ws_open")
+fn ws_open(port: Int, path: String) -> Socket
+
+@external(erlang, "howdy_inertia_test_ffi", "ws_send")
+fn ws_send(socket: Socket, text: String) -> Nil
+
+@external(erlang, "howdy_inertia_test_ffi", "ws_recv")
+fn ws_recv(socket: Socket) -> Result(String, Nil)
+
+@external(erlang, "howdy_inertia_test_ffi", "ws_close")
+fn ws_close(socket: Socket) -> Nil
+
+fn with_live_socket(run: fn(Socket, String) -> a) -> a {
+  let assert Ok(started) =
+    app(config())
+    |> howdy.bind(to: "127.0.0.1")
+    |> howdy.listening(on: 0)
+    |> howdy.start
+  use <- testing.cleanup(after: fn() { howdy.stop(started.pid) })
+  let socket = ws_open(started.data.port, "/live")
+  use <- testing.cleanup(after: fn() { ws_close(socket) })
+  let assert Ok(hello) = ws_recv(socket)
+  let assert Ok(id) =
+    json.parse(hello, {
+      use kind <- decode.field("type", decode.string)
+      use id <- decode.field("socketId", decode.string)
+      case kind {
+        "connected" -> decode.success(id)
+        _ -> decode.failure("", "connected")
+      }
+    })
+  run(socket, id)
+}
+
+fn subscribe(socket: Socket, name: String, kind: String) -> Nil {
+  ws_send(
+    socket,
+    "{\"type\":\"subscribe\",\"channel\":{\"name\":\""
+      <> name
+      <> "\",\"type\":\""
+      <> kind
+      <> "\"}}",
+  )
+}
+
+/// Wait until `count` sockets listen on the channel, as joining happens
+/// in the socket's own process.
+fn await_listeners(topic: String, count: Int, tries: Int) -> Nil {
+  case channel.size(topic) >= count, tries {
+    True, _ -> Nil
+    False, 0 -> panic as { "nobody joined " <> topic }
+    False, _ -> {
+      sleep(10)
+      await_listeners(topic, count, tries - 1)
+    }
+  }
+}
+
+@external(erlang, "timer", "sleep")
+fn sleep(milliseconds: Int) -> a
+
+pub fn live_socket_delivers_broadcasts_test() {
+  use socket, id <- with_live_socket
+  assert string.length(id) == 32
+
+  subscribe(socket, "stats", "public")
+  await_listeners("howdy_inertia:public:stats", 1, 100)
+  live.broadcast(live.public("stats"), "Tick", [])
+
+  assert ws_recv(socket)
+    == Ok(
+      "{\"type\":\"event\",\"channel\":\"public:stats\",\"payload\":{\"__inertia\":{\"event\":\"Tick\"}}}",
+    )
+}
+
+pub fn live_socket_authorizes_private_channels_test() {
+  use socket, _id <- with_live_socket
+
+  subscribe(socket, "orders.2", "private")
+  assert ws_recv(socket)
+    == Ok("{\"type\":\"rejected\",\"channel\":\"private:orders.2\"}")
+  live.broadcast(live.private("orders.2"), "OrderUpdated", [])
+  assert ws_recv(socket) == Error(Nil)
+
+  // Presence channels are not supported, and are refused quietly.
+  subscribe(socket, "room", "presence")
+  assert ws_recv(socket) == Error(Nil)
+}
+
+pub fn broadcast_to_others_test() {
+  use socket, id <- with_live_socket
+
+  subscribe(socket, "orders.1", "private")
+  await_listeners("howdy_inertia:private:orders.1", 1, 100)
+  let res =
+    testing.post("/orders/1", json.null())
+    |> testing.header("x-socket-id", id)
+    |> testing.send(app(config()))
+  assert res.status == 204
+
+  // The socket that caused it gets its own id back, so its page skips it.
+  assert ws_recv(socket)
+    == Ok(
+      "{\"type\":\"event\",\"channel\":\"private:orders.1\",\"payload\":{\"__inertia\":{\"event\":\"OrderUpdated\",\"props\":{\"order\":\"shipped\"},\"socketId\":\""
+      <> id
+      <> "\"}}}",
+    )
 }

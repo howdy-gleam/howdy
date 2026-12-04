@@ -47,6 +47,7 @@ import howdy/controller.{type Context, type GuardedContext, type Middleware}
 import howdy/flash.{type Flash}
 import howdy/inertia/internal/ssr
 import howdy/inertia/internal/vite
+import howdy/inertia/live
 import howdy/problem
 import howdy/validate.{type FieldError}
 import logging
@@ -80,6 +81,7 @@ pub opaque type Inertia {
     title: String,
     layout: fn(Root) -> String,
     share: List(fn(Context) -> List(#(String, Json))),
+    share_once: List(#(String, fn(Context) -> Json)),
     flash: Option(Flash),
     messages: fn(Request(Body)) -> problem.Messages,
     encrypt_history: Bool,
@@ -107,6 +109,7 @@ pub fn new(framework: Framework, entry entry: String) -> Inertia {
     title: "",
     layout: default_layout,
     share: [],
+    share_once: [],
     flash: None,
     messages: fn(_) { problem.english() },
     encrypt_history: False,
@@ -167,6 +170,18 @@ pub fn share(
   props: fn(Context) -> List(#(String, Json)),
 ) -> Inertia {
   Inertia(..config, share: list.append(config.share, [props]))
+}
+
+/// A shared prop the browser keeps once it has it, such as a list of
+/// countries every form uses, so later visits neither work it out nor send
+/// it again: Laravel's `Inertia::shareOnce`. A full page load sends it
+/// afresh.
+pub fn share_once(
+  config: Inertia,
+  key: String,
+  value: fn(Context) -> Json,
+) -> Inertia {
+  Inertia(..config, share_once: list.append(config.share_once, [#(key, value)]))
 }
 
 /// Show `howdy/flash` messages on pages and keep validation errors across
@@ -263,7 +278,11 @@ const ssr_ping_timeout = 1000
 // -- Middleware --------------------------------------------------------------
 
 type State {
-  State(config: Inertia, share: fn() -> List(#(String, Json)))
+  State(
+    config: Inertia,
+    share: fn() -> List(#(String, Json)),
+    share_once: List(#(String, fn() -> Json)),
+  )
 }
 
 /// The middleware that makes `render` work, and answers the parts of the
@@ -304,7 +323,11 @@ pub fn middleware(config: Inertia) -> Middleware {
         let share = fn() {
           list.flat_map(config.share, fn(props) { props(ctx) })
         }
-        let previous = put_state(State(config:, share:))
+        let share_once =
+          list.map(config.share_once, fn(prop) {
+            #(prop.0, fn() { prop.1(ctx) })
+          })
+        let previous = put_state(State(config:, share:, share_once:))
         let res = next(ctx)
         restore_state(previous)
         case inertia {
@@ -370,11 +393,30 @@ pub opaque type Page {
     encrypt_history: Option(Bool),
     clear_history: Bool,
     ssr: Bool,
+    live: List(#(String, List(live.Listener))),
+    throttles: List(#(String, Int)),
   )
 }
 
 type Prop {
-  Prop(key: String, value: fn() -> Json, load: Load, merge: Merge)
+  Prop(
+    key: String,
+    value: fn() -> Json,
+    load: Load,
+    merge: Merge,
+    once: Once,
+    scroll: Option(Pagination),
+  )
+}
+
+type Once {
+  NotOnce
+  /// Kept by the browser, for `ttl` seconds if given.
+  Once(ttl: Option(Int))
+}
+
+fn plain(key: String, value: fn() -> Json, load: Load, merge: Merge) -> Prop {
+  Prop(key:, value:, load:, merge:, once: NotOnce, scroll: None)
 }
 
 type Load {
@@ -429,11 +471,17 @@ pub fn page(component: String) -> Page {
     encrypt_history: None,
     clear_history: False,
     ssr: True,
+    live: [],
+    throttles: [],
   )
 }
 
 fn add(page: Page, key: String, value: fn() -> Json, load: Load, merge: Merge) {
-  Page(..page, props: [Prop(key:, value:, load:, merge:), ..page.props])
+  push(page, plain(key, value, load, merge))
+}
+
+fn push(page: Page, prop: Prop) -> Page {
+  Page(..page, props: [prop, ..page.props])
 }
 
 /// A prop. Adding a key twice keeps the last value.
@@ -492,6 +540,116 @@ pub fn prepend(page: Page, key: String, value: Json) -> Page {
 /// nested objects and lists included.
 pub fn deep_merge(page: Page, key: String, value: Json) -> Page {
   add(page, key, fn() { value }, Eager, DeepMerge)
+}
+
+/// A prop the browser keeps once it has it: later visits to pages with the
+/// same prop neither work it out nor send it again, as Laravel's
+/// `Inertia::once`. A full page load, or a reload that asks for it by name,
+/// sends it afresh.
+pub fn once(page: Page, key: String, value: fn() -> Json) -> Page {
+  push(page, Prop(..plain(key, value, Eager, Replace), once: Once(None)))
+}
+
+/// Like `once`, but the browser asks for it again after `seconds`.
+pub fn once_for(
+  page: Page,
+  key: String,
+  seconds seconds: Int,
+  value value: fn() -> Json,
+) -> Page {
+  push(
+    page,
+    Prop(..plain(key, value, Eager, Replace), once: Once(Some(seconds))),
+  )
+}
+
+/// Which page of results a `scroll` prop holds, and which come before and
+/// after it. Build with `page_numbers` or `cursors`.
+pub opaque type Pagination {
+  Pagination(page_name: String, current: Json, previous: Json, next: Json)
+}
+
+/// Page `current` of `last`, numbered from 1. The browser asks for the next
+/// page as `?page=3`; see `page_name`. When the number of pages is not
+/// known, give `last: current + 1` while there are more.
+pub fn page_numbers(current current: Int, last last: Int) -> Pagination {
+  let previous = case current > 1 {
+    True -> json.int(current - 1)
+    False -> json.null()
+  }
+  let next = case current < last {
+    True -> json.int(current + 1)
+    False -> json.null()
+  }
+  Pagination(page_name: "page", current: json.int(current), previous:, next:)
+}
+
+/// Pages identified by cursors, such as the id of the last row, for keyset
+/// pagination. `None` means there is no page that way.
+pub fn cursors(
+  current current: Option(String),
+  previous previous: Option(String),
+  next next: Option(String),
+) -> Pagination {
+  let cursor = fn(value) { json.nullable(value, json.string) }
+  Pagination(
+    page_name: "cursor",
+    current: cursor(current),
+    previous: cursor(previous),
+    next: cursor(next),
+  )
+}
+
+/// The query parameter the browser asks for other pages with, `page` or
+/// `cursor` by default. Give each scroll prop on a page its own.
+pub fn page_name(pagination: Pagination, name: String) -> Pagination {
+  Pagination(..pagination, page_name: name)
+}
+
+/// A page of `items` for Inertia's `InfiniteScroll` component, which loads
+/// the next or previous page as the visitor scrolls and adds it to what the
+/// page has, as Laravel's `Inertia::scroll`. The prop is `{"data": items}`.
+///
+/// ```gleam
+/// use page <- query.int_or(ctx, "page", default: 1)
+/// let #(users, last) = users.page(db, page, per_page: 20)
+/// inertia.page("Users/Index")
+/// |> inertia.scroll("users", json.array(users, user_json), inertia.page_numbers(current: page, last:))
+/// |> inertia.respond(ctx)
+/// ```
+pub fn scroll(
+  page: Page,
+  key: String,
+  items: Json,
+  pagination: Pagination,
+) -> Page {
+  let value = fn() { json.object([#("data", items)]) }
+  push(
+    page,
+    Prop(..plain(key, value, Eager, Replace), scroll: Some(pagination)),
+  )
+}
+
+/// Make a prop live: the browser reloads it whenever one of `listeners`
+/// hears its event, or takes the new value the event carries. See
+/// `howdy/inertia/live` for serving the socket and broadcasting.
+///
+/// ```gleam
+/// |> inertia.prop("order", order_json(order))
+/// |> inertia.live("order", on: [live.on(live.private("orders." <> id), ["OrderUpdated"])])
+/// ```
+pub fn live(
+  page: Page,
+  key: String,
+  on listeners: List(live.Listener),
+) -> Page {
+  Page(..page, live: list.key_set(page.live, key, listeners))
+}
+
+/// Reload a live prop at most once every `milliseconds`, instead of the
+/// client's default of once a second.
+pub fn live_throttle(page: Page, key: String, milliseconds: Int) -> Page {
+  Page(..page, throttles: list.key_set(page.throttles, key, milliseconds))
 }
 
 /// Validation errors to show on this page, by field. Usually errors arrive
@@ -571,6 +729,7 @@ fn send(
   let reset = list_header(req, "x-inertia-reset") |> result.unwrap([])
 
   let shared = state.share()
+  let shared_once = state.share_once
   let bag = request.get_header(req, "x-inertia-error-bag") |> option.from_result
   let errors =
     list.append(
@@ -579,23 +738,62 @@ fn send(
     )
   let props =
     list.flatten([
-      [
-        Prop(
-          key: "errors",
-          value: fn() { errors_json(errors) },
-          load: Always,
-          merge: Replace,
-        ),
-      ],
+      [plain("errors", fn() { errors_json(errors) }, Always, Replace)],
       list.map(shared, fn(prop) {
-        Prop(key: prop.0, value: fn() { prop.1 }, load: Eager, merge: Replace)
+        plain(prop.0, fn() { prop.1 }, Eager, Replace)
+      }),
+      list.map(shared_once, fn(prop) {
+        Prop(..plain(prop.0, prop.1, Eager, Replace), once: Once(None))
       }),
       list.reverse(page.props),
     ])
     |> last_wins
 
-  let resolved = resolve(props, partial, reset)
-  let shared_keys = list.map(shared, fn(prop) { prop.0 }) |> list.unique
+  let resolved =
+    resolve(
+      props,
+      Asked(
+        inertia:,
+        partial:,
+        reset:,
+        except_once: list_header(req, "x-inertia-except-once-props")
+          |> result.unwrap([]),
+        prepend: request.get_header(
+          req,
+          "x-inertia-infinite-scroll-merge-intent",
+        )
+          == Ok("prepend"),
+        now: now_ms(),
+      ),
+    )
+  let shared_keys =
+    list.append(
+      list.map(shared, fn(prop) { prop.0 }),
+      list.map(shared_once, fn(prop) { prop.0 }),
+    )
+    |> list.unique
+  let live_props =
+    list.filter_map(page.live, fn(entry) {
+      let #(key, listeners) = entry
+      let listed = case partial {
+        None -> True
+        Some(partial) -> wanted(key, partial)
+      }
+      case listed {
+        False -> Error(Nil)
+        True ->
+          Ok(#(
+            key,
+            json.object([
+              #("listeners", live.listeners_json(listeners)),
+              ..case list.key_find(page.throttles, key) {
+                Ok(throttle) -> [#("throttle", json.int(throttle))]
+                Error(Nil) -> []
+              }
+            ]),
+          ))
+      }
+    })
 
   let encrypt = option.unwrap(page.encrypt_history, config.encrypt_history)
   let page_json =
@@ -626,6 +824,9 @@ fn send(
             ),
           ]
         },
+        object("onceProps", resolved.once),
+        object("scrollProps", resolved.scroll),
+        object("liveProps", live_props),
         case messages {
           [] -> []
           messages -> [#("flash", flash_json(messages))]
@@ -668,6 +869,20 @@ fn send(
   }
 }
 
+/// What the request asks of the props.
+type Asked {
+  Asked(
+    inertia: Bool,
+    partial: Option(Partial),
+    reset: List(String),
+    /// Once props the browser already has.
+    except_once: List(String),
+    /// Whether infinite scroll is loading the page before, not after.
+    prepend: Bool,
+    now: Int,
+  )
+}
+
 type Resolved {
   Resolved(
     props: List(#(String, Json)),
@@ -675,16 +890,23 @@ type Resolved {
     prepend: List(String),
     deep_merge: List(String),
     deferred: List(#(String, List(String))),
+    once: List(#(String, Json)),
+    scroll: List(#(String, Json)),
   )
 }
 
-fn resolve(
-  props: List(Prop),
-  partial: Option(Partial),
-  reset: List(String),
-) -> Resolved {
+fn resolve(props: List(Prop), request: Asked) -> Resolved {
+  let Asked(partial:, reset:, ..) = request
   let empty =
-    Resolved(props: [], merge: [], prepend: [], deep_merge: [], deferred: [])
+    Resolved(
+      props: [],
+      merge: [],
+      prepend: [],
+      deep_merge: [],
+      deferred: [],
+      once: [],
+      scroll: [],
+    )
   let resolved =
     list.fold(props, empty, fn(acc, prop) {
       let send = case prop.load, partial {
@@ -693,17 +915,70 @@ fn resolve(
         Optional, None | Deferred(_), None -> False
         _, Some(partial) -> wanted(prop.key, partial)
       }
-      case send, prop.load, partial {
+      // A once prop the browser has is not sent again, unless a reload asks
+      // for it by name. Its metadata still is, so the browser keeps it.
+      let kept = case prop.once, send, request.inertia {
+        Once(_), True, True ->
+          list.contains(request.except_once, prop.key)
+          && !named(prop.key, partial)
+        _, _, _ -> False
+      }
+      let acc = case prop.once, send {
+        Once(ttl), True -> {
+          let expires = case ttl {
+            Some(seconds) -> json.int(request.now + seconds * 1000)
+            None -> json.null()
+          }
+          Resolved(..acc, once: [
+            #(
+              prop.key,
+              json.object([
+                #("prop", json.string(prop.key)),
+                #("expiresAt", expires),
+              ]),
+            ),
+            ..acc.once
+          ])
+        }
+        _, _ -> acc
+      }
+      case send && !kept, prop.load, partial {
         True, _, _ -> {
           let acc =
             Resolved(..acc, props: [#(prop.key, prop.value()), ..acc.props])
-          case prop.merge, list.contains(reset, prop.key) {
+          let resetting = list.contains(reset, prop.key)
+          let acc = case prop.merge, resetting {
             _, True | Replace, _ -> acc
             Append, False -> Resolved(..acc, merge: [prop.key, ..acc.merge])
             Prepend, False ->
               Resolved(..acc, prepend: [prop.key, ..acc.prepend])
             DeepMerge, False ->
               Resolved(..acc, deep_merge: [prop.key, ..acc.deep_merge])
+          }
+          case prop.scroll {
+            None -> acc
+            Some(pagination) -> {
+              let acc =
+                Resolved(..acc, scroll: [
+                  #(
+                    prop.key,
+                    json.object([
+                      #("pageName", json.string(pagination.page_name)),
+                      #("previousPage", pagination.previous),
+                      #("nextPage", pagination.next),
+                      #("currentPage", pagination.current),
+                      #("reset", json.bool(resetting)),
+                    ]),
+                  ),
+                  ..acc.scroll
+                ])
+              let path = prop.key <> ".data"
+              case resetting, request.prepend {
+                True, _ -> acc
+                False, True -> Resolved(..acc, prepend: [path, ..acc.prepend])
+                False, False -> Resolved(..acc, merge: [path, ..acc.merge])
+              }
+            }
           }
         }
         False, Deferred(group), None ->
@@ -718,7 +993,17 @@ fn resolve(
     deep_merge: list.reverse(resolved.deep_merge),
     deferred: list.reverse(resolved.deferred)
       |> list.map(fn(group) { #(group.0, list.reverse(group.1)) }),
+    once: list.reverse(resolved.once),
+    scroll: list.reverse(resolved.scroll),
   )
+}
+
+/// Whether a partial reload names `key` in its `only` list.
+fn named(key: String, partial: Option(Partial)) -> Bool {
+  case partial {
+    Some(Partial(only: Some(keys), ..)) -> list.contains(keys, key)
+    _ -> False
+  }
 }
 
 /// Whether a partial reload asks for `key`. `only` may name a nested prop,
@@ -766,6 +1051,16 @@ fn flag(name: String, value: Bool) -> List(#(String, Json)) {
   case value {
     True -> [#(name, json.bool(True))]
     False -> []
+  }
+}
+
+fn object(
+  name: String,
+  fields: List(#(String, Json)),
+) -> List(#(String, Json)) {
+  case fields {
+    [] -> []
+    fields -> [#(name, json.object(fields))]
   }
 }
 
@@ -1070,6 +1365,9 @@ fn require_state(caller: String) -> State {
       }
   }
 }
+
+@external(erlang, "howdy_inertia_ffi", "now_ms")
+fn now_ms() -> Int
 
 @external(erlang, "howdy_inertia_ffi", "put_state")
 fn put_state(state: State) -> Result(State, Nil)

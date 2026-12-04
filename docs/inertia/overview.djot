@@ -97,6 +97,8 @@ inertia.page("Dashboard")
 | `defer`, `defer_in` | `Inertia::defer` | straight after the page loads, in a request of its own |
 | `always` | `Inertia::always` | with every response, whatever was asked for |
 | `merge`, `prepend`, `deep_merge` | `Inertia::merge` and friends | added to what the page has on a partial reload, for "load more" lists |
+| `once`, `once_for` | `Inertia::once` | until the browser has it; later visits leave it out |
+| `scroll` | `Inertia::scroll` | a page of results for `InfiniteScroll`; see below |
 
 Partial reloads, such as `router.reload({ only: ["users"] })`, only run the
 `computed`, `optional` and deferred functions for the props they ask for.
@@ -117,6 +119,211 @@ inertia.new(inertia.React, entry: "assets/app.tsx")
 
 The function runs for each page rendered. A page's own prop with the same
 key wins.
+
+## Once props
+
+Some props rarely change but are large or slow to work out, such as the
+plans on a pricing page or the countries every address form lists. Make
+them once props, and the browser keeps them: later visits to pages with
+the same prop neither work them out nor send them again.
+
+```gleam
+inertia.page("Billing")
+|> inertia.once("plans", fn() { plans_json(load_plans(db)) })
+|> inertia.respond(ctx)
+```
+
+`once_for(page, "rates", seconds: 3600, value: ...)` makes the browser ask
+again after an hour. For a prop every page shares, use `share_once` in the
+configuration:
+
+```gleam
+|> inertia.share_once("countries", fn(_ctx) { countries_json() })
+```
+
+A full page load always sends them, and so does a reload that names them,
+`router.reload({ only: ["plans"] })`.
+
+## Infinite scroll
+
+`scroll` gives Inertia's `InfiniteScroll` component a page of results. The
+component asks for the next page as the visitor scrolls, and adds it to
+what the page shows. Read the page number from the query, load that page,
+and say where it sits:
+
+```gleam
+controller.get("/users", fn(ctx) {
+  use page <- query.int_or(ctx, "page", default: 1)
+  let #(users, last_page) = users.page(db, page, per_page: 20)
+  inertia.page("Users/Index")
+  |> inertia.scroll(
+    "users",
+    json.array(users, user_json),
+    inertia.page_numbers(current: page, last: last_page),
+  )
+  |> inertia.respond(ctx)
+})
+```
+
+```tsx
+// assets/Pages/Users/Index.tsx
+import { InfiniteScroll } from '@inertiajs/react'
+
+export default function Index({ users }) {
+  return (
+    <InfiniteScroll data="users">
+      {users.data.map((user) => <div key={user.id}>{user.name}</div>)}
+    </InfiniteScroll>
+  )
+}
+```
+
+The prop arrives as `{ data: [...] }`. Pages loaded while scrolling up go
+before the others, and pages loaded while scrolling down go after them.
+For keyset pagination use `inertia.cursors(current:, previous:, next:)`
+with the cursors as strings. Give each scroll prop on a page its own query
+parameter with `inertia.page_name`, as in
+`inertia.page_numbers(current: page, last:) |> inertia.page_name("users")`.
+
+## Live props
+
+A live prop updates itself when something changes on the server. A page
+showing an order can reload the `order` prop the moment someone else ships
+it, with no polling. Say which channel and events the prop listens to:
+
+```gleam
+import howdy/inertia/live
+
+inertia.page("Orders/Show")
+|> inertia.prop("order", order_json(order))
+|> inertia.live("order", on: [
+  live.on(live.private("orders." <> id), ["OrderUpdated"]),
+])
+|> inertia.respond(ctx)
+```
+
+Then broadcast when the order changes, from a handler, a job or anywhere
+else in the app:
+
+```gleam
+live.broadcast(live.private("orders." <> id), "OrderUpdated", [])
+```
+
+Every page listening reloads its `order` prop, once a second at most
+(change that with `inertia.live_throttle`). To spare the reload, send the
+new value with the event as
+`[#("order", order_json(order))]`. Only send values every listener on the
+channel may see. When the change comes from a request a page made, use
+`live.broadcast_to_others(ctx, ...)`: that page already has the change, so
+it ignores the event.
+
+### The socket
+
+Pages listen over a WebSocket the app serves. Mount it behind the guard
+that signs people in, and decide who may listen on each private channel:
+
+```gleam
+controller.get("/inertia/live", fn(ctx) {
+  live.socket(ctx, authorize: fn(channel) {
+    case live.name(channel) {
+      "orders." <> id -> can_see_order(ctx, id)
+      _ -> False
+    }
+  })
+})
+```
+
+Anyone may listen on a `live.public` channel. A `live.private` channel
+needs `authorize` to agree. It runs with the request that opened the
+socket, so it sees that request's cookies and guard. Broadcasts reach
+sockets on every connected node.
+
+In the browser, save this transport as `assets/howdy-live.js`:
+
+```js
+// Live props over a howdy WebSocket: pass `live: howdyLive()` to createInertiaApp.
+export function howdyLive(url = '/inertia/live') {
+  const channels = new Map()
+  const statusListeners = new Set()
+  let socket = null
+  let socketId = null
+  let connected = false
+  let retries = 0
+
+  const keyOf = (channel) => `${channel.type}:${channel.name}`
+  const send = (message) => {
+    if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message))
+  }
+  const subscribe = ({ name, type }) => send({ type: 'subscribe', channel: { name, type } })
+  const setConnected = (value) => {
+    connected = value
+    statusListeners.forEach((listener) => listener(value))
+  }
+
+  function connect() {
+    const target = new URL(url, globalThis.location?.href)
+    if (target.protocol === 'http:') target.protocol = 'ws:'
+    if (target.protocol === 'https:') target.protocol = 'wss:'
+    socket = new WebSocket(target)
+    socket.onmessage = ({ data }) => {
+      const message = JSON.parse(data)
+      if (message.type === 'connected') {
+        socketId = message.socketId
+        retries = 0
+        channels.forEach(({ channel }) => subscribe(channel))
+        setConnected(true)
+      } else if (message.type === 'event') {
+        channels.get(message.channel)?.handlers.forEach((handler) => handler(message.payload))
+      } else if (message.type === 'rejected') {
+        console.warn(`Not allowed to listen on ${message.channel}`)
+      }
+    }
+    socket.onclose = () => {
+      socketId = null
+      if (connected) setConnected(false)
+      setTimeout(connect, Math.min(1000 * 2 ** retries++, 30000))
+    }
+  }
+
+  return {
+    socketId: () => socketId,
+    onStatusChange(listener) {
+      statusListeners.add(listener)
+      return () => statusListeners.delete(listener)
+    },
+    subscribeToChannel(channel, handler) {
+      if (!socket) connect()
+      const key = keyOf(channel)
+      let entry = channels.get(key)
+      if (!entry) {
+        entry = { channel, handlers: new Set() }
+        channels.set(key, entry)
+        subscribe(channel)
+      }
+      entry.handlers.add(handler)
+      return () => {
+        entry.handlers.delete(handler)
+        if (entry.handlers.size === 0) {
+          channels.delete(key)
+          send({ type: 'unsubscribe', channel: { name: channel.name, type: channel.type } })
+        }
+      }
+    },
+  }
+}
+```
+
+and pass it to Inertia:
+
+```tsx
+import { createInertiaApp } from '@inertiajs/react'
+import { howdyLive } from './howdy-live'
+
+createInertiaApp({ pages: './Pages', live: howdyLive() })
+```
+
+It connects on the first live prop, reconnects by itself, and reloads every
+live prop after a dropped connection so nothing is missed.
 
 ## Forms and validation
 
@@ -336,6 +543,6 @@ let assert Ok(name) =
 
 ## What is not supported yet
 
-Once props, infinite-scroll props, live props and Precognition are not
-supported yet. A partial reload that asks for a nested
-prop such as `auth.user` gets the whole of `auth`.
+Precognition is not supported yet. Neither are presence and encrypted
+channels for live props, or deferred and optional once or scroll props. A partial reload that asks for a nested prop such as
+`auth.user` gets the whole of `auth`.

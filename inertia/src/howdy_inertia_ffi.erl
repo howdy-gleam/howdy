@@ -1,5 +1,6 @@
 -module(howdy_inertia_ffi).
--export([put_state/1, get_state/0, restore_state/1, cached/1, cache/2, md5_hex/1]).
+-export([put_state/1, get_state/0, restore_state/1, cached/1, cache/2, md5_hex/1,
+         random_id/0, now_ms/0]).
 
 -define(STATE, howdy_inertia_state).
 
@@ -40,3 +41,10 @@ cache(Key, Value) ->
 
 md5_hex(Bits) ->
     string:lowercase(binary:encode_hex(erlang:md5(Bits))).
+
+%% A live socket's id, sent back by the browser as X-Socket-Id.
+random_id() ->
+    string:lowercase(binary:encode_hex(crypto:strong_rand_bytes(16))).
+
+now_ms() ->
+    erlang:system_time(millisecond).
