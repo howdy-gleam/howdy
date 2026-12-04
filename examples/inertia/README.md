@@ -18,7 +18,9 @@ It listens on 127.0.0.1:8794. Open <http://localhost:8794>.
   `InfiniteScroll` and `inertia.scroll`.
 - **Order** has a live status. Open it in two tabs and change it in one:
   the other updates without a reload, over the WebSocket at
-  `/inertia/live`.
+  `/inertia/live`. It is a presence channel, so the page also lists who
+  is viewing the order; open it in another browser to see a second guest
+  join and leave.
 - **Contacts** posts a form with `useForm`. Leave it empty to see the
   errors, which `inertia.with_errors` sends back; fill it in to see the
   flash message.

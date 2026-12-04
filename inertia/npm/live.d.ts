@@ -1,6 +1,6 @@
 export interface LiveChannel {
   name: string
-  type: 'public' | 'private' | string
+  type: 'public' | 'private' | 'presence' | string
 }
 
 export interface HowdyLiveTransport {

@@ -28,8 +28,22 @@
 //// Every page listening reloads its `order` prop. Pass props to send their
 //// new values with the event and spare the reload, but only values every
 //// listener on the channel may see.
+////
+//// A presence channel also knows who is listening. Serve the socket with
+//// `socket_as`, saying who the visitor is, and list them in a prop that
+//// reloads as people come and go:
+////
+//// ```gleam
+//// let viewers = live.presence("orders." <> id)
+////
+//// inertia.page("Orders/Show")
+//// |> inertia.computed("viewers", fn() { json.preprocessed_array(live.members(viewers)) })
+//// |> inertia.live("viewers", on: [live.on(viewers, [live.joined, live.left])])
+//// ```
 
+import gleam/dict.{type Dict}
 import gleam/dynamic/decode
+import gleam/erlang/process.{type Pid}
 import gleam/http/request
 import gleam/http/response.{type Response}
 import gleam/json.{type Json}
@@ -38,34 +52,56 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import howdy/content.{type Content}
 import howdy/controller.{type GuardedContext}
-import howdy/websocket
+import howdy/inertia/internal/value
+import howdy/websocket.{type Socket}
 import howdy/websocket/channel as topics
+import howdy/websocket/presence.{type Presence}
 
-/// A channel the browser listens on. Anyone may listen on a public one; a
-/// private one only when the socket's `authorize` agrees.
+/// A channel the browser listens on. Anyone may listen on a public one;
+/// a private or presence one only when the socket's `authorize` agrees.
 pub opaque type Channel {
-  Channel(name: String, private: Bool)
+  Channel(name: String, kind: Kind)
+}
+
+type Kind {
+  Public
+  Private
+  PresenceChannel
 }
 
 /// A channel anyone may listen on, such as `"stats"`.
 pub fn public(name: String) -> Channel {
-  Channel(name:, private: False)
+  Channel(name:, kind: Public)
 }
 
 /// A channel only those `authorize` allows may listen on, such as
 /// `"orders.42"` for the people who can see order 42.
 pub fn private(name: String) -> Channel {
-  Channel(name:, private: True)
+  Channel(name:, kind: Private)
 }
 
-/// The channel's name, as given to `public` or `private`.
+/// A private channel that also knows who is listening: `members` lists
+/// them, and the channel's listeners hear `joined` and `left` as they come
+/// and go. Only a socket served with `socket_as` may listen, as it says who
+/// the visitor is.
+pub fn presence(name: String) -> Channel {
+  Channel(name:, kind: PresenceChannel)
+}
+
+/// The channel's name, as given to `public`, `private` or `presence`.
 pub fn name(channel: Channel) -> String {
   channel.name
 }
 
-/// Whether listening needs `authorize` to agree.
+/// Whether listening needs `authorize` to agree: true for private and
+/// presence channels.
 pub fn is_private(channel: Channel) -> Bool {
-  channel.private
+  channel.kind != Public
+}
+
+/// Whether it is a presence channel.
+pub fn is_presence(channel: Channel) -> Bool {
+  channel.kind == PresenceChannel
 }
 
 /// Events on one channel that a live prop reloads on. Build with `on`.
@@ -79,9 +115,10 @@ pub fn on(channel: Channel, events: List(String)) -> Listener {
 }
 
 fn kind(channel: Channel) -> String {
-  case channel.private {
-    True -> "private"
-    False -> "public"
+  case channel.kind {
+    Public -> "public"
+    Private -> "private"
+    PresenceChannel -> "presence"
   }
 }
 
@@ -168,6 +205,48 @@ fn send(
   )
 }
 
+// -- Presence ----------------------------------------------------------------
+
+/// Who a visitor is on presence channels: an `id` that is the same for each
+/// of their tabs and devices, usually their user id, and `info` to show
+/// others, such as their name. Build with `member`.
+pub opaque type Member {
+  Member(id: String, info: Json)
+}
+
+/// The visitor with this `id`, shown to others as `info`.
+pub fn member(id id: String, info info: Json) -> Member {
+  Member(id:, info:)
+}
+
+/// The event a presence channel's listeners hear when someone starts
+/// listening.
+pub const joined = "MemberJoined"
+
+/// The event a presence channel's listeners hear when someone stops
+/// listening, by leaving the page, closing it or losing their connection.
+pub const left = "MemberLeft"
+
+fn members_presence() -> Presence(Json) {
+  presence.new(
+    "howdy_inertia",
+    encode: fn(info) { info },
+    decoder: decode.dynamic |> decode.map(value.from_dynamic),
+  )
+}
+
+/// The `info` of everyone listening on a presence channel, across every
+/// node, once each however many tabs they have open, ordered by id. Empty
+/// for other channels.
+pub fn members(channel: Channel) -> List(Json) {
+  case channel.kind {
+    PresenceChannel ->
+      presence.list(members_presence(), channel.name)
+      |> list.filter_map(fn(entry) { list.first(entry.metas) })
+    Public | Private -> []
+  }
+}
+
 // -- The socket --------------------------------------------------------------
 
 type Command {
@@ -185,9 +264,10 @@ fn command_decoder() -> decode.Decoder(Command) {
   use action <- decode.field("type", decode.string)
   use #(name, kind) <- decode.field("channel", channel)
   let channel = case kind {
-    "public" -> Ok(Channel(name:, private: False))
-    "private" -> Ok(Channel(name:, private: True))
-    // Presence and encrypted channels are not supported.
+    "public" -> Ok(Channel(name:, kind: Public))
+    "private" -> Ok(Channel(name:, kind: Private))
+    "presence" -> Ok(Channel(name:, kind: PresenceChannel))
+    // Encrypted channels are not supported.
     _ -> Error(Nil)
   }
   decode.success(case action, channel {
@@ -215,10 +295,46 @@ fn command_decoder() -> decode.Decoder(Command) {
 /// `authorize` runs each time the page asks to listen on a private
 /// channel, with the request that opened the socket, so it sees the
 /// cookies and guard of that request. Public channels need no permission.
-/// Only pages from the app's own origin may connect.
+/// Only pages from the app's own origin may connect. Presence channels are
+/// refused; serve them with `socket_as`.
 pub fn socket(
   ctx: GuardedContext(guarded),
   authorize authorize: fn(Channel) -> Bool,
+) -> Response(Content) {
+  serve(ctx, None, authorize)
+}
+
+/// `socket` for a visitor known as `member` on presence channels, which
+/// they may listen on when `authorize` agrees, as for private ones:
+///
+/// ```gleam
+/// controller.get("/inertia/live", fn(ctx) {
+///   let user = ctx.guard
+///   let member = live.member(id: user.id, info: json.object([#("name", json.string(user.name))]))
+///   live.socket_as(ctx, member, authorize: fn(channel) { can_see(user, channel) })
+/// })
+/// ```
+pub fn socket_as(
+  ctx: GuardedContext(guarded),
+  member: Member,
+  authorize authorize: fn(Channel) -> Bool,
+) -> Response(Content) {
+  serve(ctx, Some(member), authorize)
+}
+
+type State {
+  State(id: String, watchers: Dict(String, Pid))
+}
+
+/// What a presence channel's watcher tells the socket.
+type Changed {
+  Changed(channel: Channel, event: String, members: List(Json))
+}
+
+fn serve(
+  ctx: GuardedContext(guarded),
+  member: Option(Member),
+  authorize: fn(Channel) -> Bool,
 ) -> Response(Content) {
   websocket.new(fn(socket) {
     let id = random_id()
@@ -230,29 +346,199 @@ pub fn socket(
           #("socketId", json.string(id)),
         ]),
       )
-    id
+    State(id:, watchers: dict.new())
   })
-  |> websocket.on_json(command_decoder(), fn(socket, id, command) {
-    case command {
-      Subscribe(channel) ->
-        case !channel.private || authorize(channel) {
-          True -> topics.join(socket, topic(channel))
-          False ->
-            websocket.send_json(
-              socket,
-              json.object([
-                #("type", json.string("rejected")),
-                #("channel", json.string(key(channel))),
-              ]),
-            )
-            |> result.unwrap(Nil)
-        }
-      Unsubscribe(channel) -> topics.leave(socket, topic(channel))
-      Unknown -> Nil
+  |> websocket.on_json(command_decoder(), fn(socket, state, command) {
+    websocket.continue(case command {
+      Subscribe(channel) -> subscribe(socket, state, channel, member, authorize)
+      Unsubscribe(channel) -> unsubscribe(socket, state, channel, member)
+      Unknown -> state
+    })
+  })
+  |> websocket.on_message(fn(socket, state, changed: Changed) {
+    // A watcher's last words can arrive after the channel was left.
+    case dict.has_key(state.watchers, changed.channel.name) {
+      True -> {
+        let payload =
+          json.object([
+            #(
+              "__inertia",
+              json.object([#("event", json.string(changed.event))]),
+            ),
+            #("members", json.preprocessed_array(changed.members)),
+          ])
+        let _ =
+          websocket.send_json(
+            socket,
+            json.object([
+              #("type", json.string("event")),
+              #("channel", json.string(key(changed.channel))),
+              #("payload", payload),
+            ]),
+          )
+        Nil
+      }
+      False -> Nil
     }
-    websocket.continue(id)
+    websocket.continue(state)
   })
   |> websocket.upgrade(ctx)
+}
+
+fn subscribe(
+  socket: Socket(Changed),
+  state: State,
+  channel: Channel,
+  member: Option(Member),
+  authorize: fn(Channel) -> Bool,
+) -> State {
+  let allowed = case channel.kind, member {
+    Public, _ -> True
+    Private, _ -> authorize(channel)
+    PresenceChannel, Some(_) -> authorize(channel)
+    PresenceChannel, None -> False
+  }
+  case allowed, channel.kind, member {
+    False, _, _ -> {
+      let _ =
+        websocket.send_json(
+          socket,
+          json.object([
+            #("type", json.string("rejected")),
+            #("channel", json.string(key(channel))),
+          ]),
+        )
+      state
+    }
+    True, PresenceChannel, Some(member) ->
+      case dict.has_key(state.watchers, channel.name) {
+        True -> state
+        False -> {
+          topics.join(socket, topic(channel))
+          // Watch before joining, so this page hears of itself and
+          // reloads the members it was rendered without.
+          let watcher = watch(socket, channel)
+          presence.track(
+            members_presence(),
+            websocket.pid(socket),
+            channel.name,
+            key: member.id,
+            meta: member.info,
+          )
+          State(
+            ..state,
+            watchers: dict.insert(state.watchers, channel.name, watcher),
+          )
+        }
+      }
+    True, _, _ -> {
+      topics.join(socket, topic(channel))
+      state
+    }
+  }
+}
+
+fn unsubscribe(
+  socket: Socket(Changed),
+  state: State,
+  channel: Channel,
+  member: Option(Member),
+) -> State {
+  topics.leave(socket, topic(channel))
+  case channel.kind, member, dict.get(state.watchers, channel.name) {
+    PresenceChannel, Some(member), Ok(watcher) -> {
+      process.kill(watcher)
+      presence.untrack(
+        members_presence(),
+        websocket.pid(socket),
+        channel.name,
+        key: member.id,
+      )
+      State(..state, watchers: dict.delete(state.watchers, channel.name))
+    }
+    _, _, _ -> state
+  }
+}
+
+/// Start a process that tells the socket when someone joins or leaves a
+/// presence channel, until the socket exits or kills it. Returns once it
+/// is watching.
+fn watch(socket: Socket(Changed), channel: Channel) -> Pid {
+  let subject = websocket.subject(socket)
+  let owner = websocket.pid(socket)
+  let ready = process.new_subject()
+  let pid =
+    process.spawn_unlinked(fn() {
+      let monitor = process.monitor(owner)
+      let diffs = process.new_subject()
+      let present =
+        presence.subscribe(members_presence(), channel.name, diffs, fn(diff) {
+          diff
+        })
+        |> list.map(fn(entry) { #(entry.key, list.length(entry.metas)) })
+        |> dict.from_list
+      process.send(ready, Nil)
+      let selector =
+        process.new_selector()
+        |> process.select_map(diffs, Ok)
+        |> process.select_specific_monitor(monitor, Error)
+      watch_loop(selector, subject, channel, present)
+    })
+  let assert Ok(Nil) = process.receive(ready, 5000)
+    as "howdy/inertia/live: the presence tracker did not answer"
+  pid
+}
+
+/// `present` counts each member's connections, so a second tab of someone
+/// already there is no news, and neither is closing it.
+fn watch_loop(
+  selector: process.Selector(Result(presence.Diff(Json), process.Down)),
+  subject: process.Subject(Changed),
+  channel: Channel,
+  present: Dict(String, Int),
+) -> Nil {
+  case process.selector_receive_forever(selector) {
+    Ok(diff) -> {
+      let before = present
+      let present =
+        list.fold(diff.joins, present, fn(present, entry) {
+          dict.upsert(present, entry.key, fn(count) {
+            option.unwrap(count, 0) + list.length(entry.metas)
+          })
+        })
+      let present =
+        list.fold(diff.leaves, present, fn(present, entry) {
+          let count =
+            result.unwrap(dict.get(present, entry.key), 0)
+            - list.length(entry.metas)
+          case count > 0 {
+            True -> dict.insert(present, entry.key, count)
+            False -> dict.delete(present, entry.key)
+          }
+        })
+      let arrived =
+        list.filter(diff.joins, fn(entry) {
+          !dict.has_key(before, entry.key) && dict.has_key(present, entry.key)
+        })
+      let gone =
+        list.filter(diff.leaves, fn(entry) {
+          dict.has_key(before, entry.key) && !dict.has_key(present, entry.key)
+        })
+      let infos = fn(entries: List(presence.Entry(Json))) {
+        list.filter_map(entries, fn(entry) { list.first(entry.metas) })
+      }
+      case arrived {
+        [] -> Nil
+        _ -> process.send(subject, Changed(channel, joined, infos(arrived)))
+      }
+      case gone {
+        [] -> Nil
+        _ -> process.send(subject, Changed(channel, left, infos(gone)))
+      }
+      watch_loop(selector, subject, channel, present)
+    }
+    Error(_) -> Nil
+  }
 }
 
 @external(erlang, "howdy_inertia_ffi", "random_id")

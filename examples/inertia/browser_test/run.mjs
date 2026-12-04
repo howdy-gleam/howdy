@@ -140,6 +140,27 @@ await run(
       equal(await page.evaluate('window.marker'), 1, 'still without reloading');
     },
 
+    async 'an order shows who else is viewing it'(page) {
+      await page.goto('/orders/2');
+      await page.until(`/^Guest \\d+ \\(you\\)$/.test(${text('#viewers')})`, 5000);
+
+      // Someone else opens the order, from outside the page.
+      const other = new WebSocket(`${BASE.replace('http', 'ws')}/inertia/live`);
+      await new Promise((resolve, reject) => {
+        other.onmessage = ({ data }) => {
+          if (JSON.parse(data).type === 'connected') resolve();
+        };
+        other.onerror = reject;
+      });
+      other.send(JSON.stringify({ type: 'subscribe', channel: { name: 'orders.2', type: 'presence' } }));
+      await page.until(`${text('#viewers')}.split(', ').length === 2`, 5000);
+      ok((await page.evaluate(text('#viewers'))).includes('(you)'), 'still listed');
+
+      // And leaves.
+      other.close();
+      await page.until(`${text('#viewers')}.split(', ').length === 1`, 5000);
+    },
+
     async 'a broken link shows the error page'(page) {
       await page.goto('/')
       await page.evaluate('window.marker = 1')

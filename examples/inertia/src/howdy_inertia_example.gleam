@@ -1,6 +1,7 @@
 //// A small app with React pages served by howdy_inertia: a server-rendered
 //// home page with a deferred prop, a feed that loads more as you scroll, an
-//// order whose status updates live, and a contact form with validation
+//// order whose status updates live and that shows who else is viewing it,
+//// and a contact form with validation
 //// errors and a flash message.
 ////
 //// The data lives in an in-memory store, so it starts fresh on each run.
@@ -11,11 +12,13 @@ import gleam/http/response.{type Response}
 import gleam/int
 import gleam/json.{type Json}
 import gleam/list
+import gleam/option.{None, Some}
 import gleam/otp/actor
 import howdy
 import howdy/body
 import howdy/content.{type Content}
 import howdy/controller.{type Context}
+import howdy/cookie
 import howdy/flash
 import howdy/health
 import howdy/inertia
@@ -77,9 +80,13 @@ fn routes(store: Store, messages: flash.Flash) -> controller.Controller {
     create_contact(ctx, store, messages)
   })
   |> controller.get("/inertia/live", fn(ctx) {
-    // Anyone may follow the example's orders; a real app checks here that
-    // the person signed in may see the order.
-    live.socket(ctx, authorize: fn(channel) {
+    // Visitors are guests, known by the name the order page gave them; a
+    // real app says who signed in. Anyone may follow the example's orders;
+    // a real app checks here that the person may see the order.
+    use name <- cookie.string_or(ctx, "guest", default: guest_name())
+    let member =
+      live.member(id: name, info: json.object([#("name", json.string(name))]))
+    live.socket_as(ctx, member, authorize: fn(channel) {
       case live.name(channel) {
         "orders." <> _ -> True
         _ -> False
@@ -146,19 +153,42 @@ fn numbers(from first: Int, to last: Int) -> List(Int) {
 
 // -- Orders ------------------------------------------------------------------
 
+/// The order's channel. A presence channel knows who is listening, so the
+/// page can show who else is viewing the order.
 fn channel(id: String) -> live.Channel {
-  live.private("orders." <> id)
+  live.presence("orders." <> id)
 }
 
 fn order(ctx: Context, store: Store) -> Response(Content) {
   let assert Ok(id) = controller.param(ctx, "id")
-  inertia.page("Orders/Show")
-  |> inertia.prop("id", json.string(id))
-  |> inertia.computed("status", fn() {
-    json.string(call(store, GetStatus(id, _)))
-  })
-  |> inertia.live("status", on: [live.on(channel(id), ["StatusChanged"])])
-  |> inertia.respond(ctx)
+  use guest <- cookie.optional_string(ctx, "guest")
+  let #(name, new) = case guest {
+    Some(name) -> #(name, False)
+    None -> #(guest_name(), True)
+  }
+  let res =
+    inertia.page("Orders/Show")
+    |> inertia.prop("id", json.string(id))
+    |> inertia.prop("you", json.string(name))
+    |> inertia.computed("status", fn() {
+      json.string(call(store, GetStatus(id, _)))
+    })
+    |> inertia.live("status", on: [live.on(channel(id), ["StatusChanged"])])
+    |> inertia.computed("viewers", fn() {
+      json.preprocessed_array(live.members(channel(id)))
+    })
+    |> inertia.live("viewers", on: [
+      live.on(channel(id), [live.joined, live.left]),
+    ])
+    |> inertia.respond(ctx)
+  case new {
+    True -> cookie.set(res, "guest", name, cookie.defaults())
+    False -> res
+  }
+}
+
+fn guest_name() -> String {
+  "Guest " <> int.to_string(100 + int.random(900))
 }
 
 fn set_status(ctx: Context, store: Store) -> Response(Content) {

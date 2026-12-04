@@ -290,6 +290,51 @@ createInertiaApp({ pages: './Pages', live: howdyLive() })
 It connects on the first live prop, reconnects by itself, and reloads every
 live prop after a dropped connection so nothing is missed.
 
+### Who is here
+
+A `live.presence` channel is a private channel that also knows who is
+listening, as Laravel's presence channels do. A page can show who else
+is looking at an order, and keep the list current:
+
+```gleam
+let channel = live.presence("orders." <> id)
+
+inertia.page("Orders/Show")
+|> inertia.prop("order", order_json(order))
+|> inertia.live("order", on: [live.on(channel, ["OrderUpdated"])])
+|> inertia.computed("viewers", fn() {
+  json.preprocessed_array(live.members(channel))
+})
+|> inertia.live("viewers", on: [live.on(channel, [live.joined, live.left])])
+|> inertia.respond(ctx)
+```
+
+`live.members` lists the `info` of everyone listening, across every
+connected node. Serve the socket with `live.socket_as`, saying who the
+visitor is:
+
+```gleam
+controller.get("/inertia/live", fn(ctx) {
+  let user = ctx.guard
+  let member =
+    live.member(id: user.id, info: json.object([#("name", json.string(user.name))]))
+  live.socket_as(ctx, member, authorize: fn(channel) {
+    can_see(user, live.name(channel))
+  })
+})
+```
+
+The `id` is the same for each of someone's tabs, so they are listed
+once, join when the first tab starts listening and leave when the last
+one stops, by closing the page, visiting another or losing the
+connection. Their `info` goes to everyone else on the channel, so keep it
+to what those people may see. A socket served by `live.socket` refuses
+presence channels, as it does not know who the visitor is.
+
+`live.joined` and `live.left` carry who came or went as `members`, which
+a page can read in Inertia's `live` event, for a notice such as "Ann
+joined".
+
 ## Forms and validation
 
 Post forms with Inertia's `useForm` or `<Form>`, which send JSON, read
@@ -642,4 +687,4 @@ original request again with `testing.cookie`.
 
 ## What is not supported yet
 
-Presence and encrypted channels for live props are not supported yet.
+Encrypted channels for live props are not supported yet.

@@ -44,7 +44,7 @@ Deferred, optional and always props, the equivalents of Laravel's
 `Inertia::defer` and friends, go on a page builder. Modifiers named by
 the prop's key then say how the browser combines it: `merge`, `prepend`,
 `deep_merge` and `match_on`, `once`, infinite `scroll`, and `live` over a
-howdy WebSocket.
+howdy WebSocket, with presence channels that list who is on a page.
 
 ```gleam
 inertia.page("Dashboard")

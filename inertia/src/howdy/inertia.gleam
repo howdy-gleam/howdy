@@ -47,6 +47,7 @@ import howdy/context.{type Body}
 import howdy/controller.{type Context, type GuardedContext, type Middleware}
 import howdy/flash.{type Flash}
 import howdy/inertia/internal/ssr
+import howdy/inertia/internal/value
 import howdy/inertia/internal/vite
 import howdy/inertia/live
 import howdy/middleware
@@ -1254,7 +1255,7 @@ fn pick(
   except: List(List(String)),
 ) -> Json {
   case decode.run(value, decode.dict(decode.string, decode.dynamic)) {
-    Error(_) -> from_dynamic(value)
+    Error(_) -> value.from_dynamic(value)
     Ok(fields) ->
       dict.to_list(fields)
       |> list.sort(fn(a, b) { string.compare(a.0, b.0) })
@@ -1273,7 +1274,7 @@ fn pick(
               False -> only_here
             }
             case only_rest, except_here {
-              [], [] -> Ok(#(name, from_dynamic(value)))
+              [], [] -> Ok(#(name, value.from_dynamic(value)))
               _, _ -> Ok(#(name, pick(value, only_rest, except_here)))
             }
           }
@@ -1291,26 +1292,6 @@ fn inside(name: String, paths: List(List(String))) -> List(List(String)) {
       _ -> Error(Nil)
     }
   })
-}
-
-/// Encode a value read back from JSON.
-fn from_dynamic(value: Dynamic) -> Json {
-  let decoder =
-    decode.one_of(decode.string |> decode.map(json.string), [
-      decode.bool |> decode.map(json.bool),
-      decode.int |> decode.map(json.int),
-      decode.float |> decode.map(json.float),
-      decode.list(decode.dynamic)
-        |> decode.map(json.array(_, from_dynamic)),
-      decode.dict(decode.string, decode.dynamic)
-        |> decode.map(fn(fields) {
-          dict.to_list(fields)
-          |> list.sort(fn(a, b) { string.compare(a.0, b.0) })
-          |> list.map(fn(field) { #(field.0, from_dynamic(field.1)) })
-          |> json.object
-        }),
-    ])
-  decode.run(value, decoder) |> result.unwrap(json.null())
 }
 
 /// Whether a partial reload names `key` in its `only` list.

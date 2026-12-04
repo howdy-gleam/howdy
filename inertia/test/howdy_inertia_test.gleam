@@ -977,9 +977,11 @@ pub fn live_socket_authorizes_private_channels_test() {
   live.broadcast(live.private("orders.2"), "OrderUpdated", [])
   assert ws_recv(socket) == Error(Nil)
 
-  // Presence channels are not supported, and are refused quietly.
-  subscribe(socket, "room", "presence")
-  assert ws_recv(socket) == Error(Nil)
+  // A socket served by `socket` does not know who the visitor is, so it
+  // refuses presence channels.
+  subscribe(socket, "orders.1", "presence")
+  assert ws_recv(socket)
+    == Ok("{\"type\":\"rejected\",\"channel\":\"presence:orders.1\"}")
 }
 
 pub fn broadcast_to_others_test() {

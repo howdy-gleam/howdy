@@ -50,6 +50,17 @@ import { howdyLive } from '@howdy/inertia'
 createInertiaApp({ pages: './Pages', live: howdyLive() })
 ```
 
-It talks to the socket `live.socket` from `howdy/inertia/live` serves, at
-`/inertia/live` unless given another path. It connects on the first live
-prop and reconnects by itself.
+It talks to the socket `live.socket` (or `live.socket_as`, for presence
+channels) from `howdy/inertia/live` serves, at `/inertia/live` unless given
+another path. It connects on the first live prop and reconnects by itself.
+
+On a presence channel, the `MemberJoined` and `MemberLeft` events carry
+who came or went as `members`, for a page that wants to say so:
+
+```js
+router.on('live', (event) => {
+  if (event.detail.event === 'MemberJoined') {
+    toast(`${event.detail.payload.members[0].name} joined`)
+  }
+})
+```

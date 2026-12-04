@@ -3,7 +3,14 @@ import Layout from '../../Layout'
 
 const statuses = ['placed', 'packed', 'shipped']
 
-export default function Show({ id, status }: { id: string; status: string }) {
+type Props = {
+  id: string
+  status: string
+  you: string
+  viewers: { name: string }[]
+}
+
+export default function Show({ id, status, you, viewers }: Props) {
   const set = (status: string) => router.post(`/orders/${id}/status`, { status }, { preserveScroll: true })
   return (
     <Layout title={`Order ${id}`}>
@@ -17,6 +24,12 @@ export default function Show({ id, status }: { id: string; status: string }) {
           Mark {s}
         </button>
       ))}
+      <p>
+        Viewing now:{' '}
+        <output id="viewers">
+          {viewers.map((viewer) => (viewer.name === you ? `${viewer.name} (you)` : viewer.name)).join(', ')}
+        </output>
+      </p>
     </Layout>
   )
 }
