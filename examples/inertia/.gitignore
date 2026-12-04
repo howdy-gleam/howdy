@@ -1,0 +1,4 @@
+node_modules/
+priv/hot
+priv/static/build/
+priv/ssr/

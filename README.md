@@ -655,6 +655,8 @@ howdy.new() |> howdy.middleware(inertia.middleware(pages))
 inertia.render(ctx, "Users/Show", [#("user", user_json(user))])
 ```
 
+See `examples/inertia` for a working React app.
+
 ### Rich text
 
 `howdy/ui/rich_text` is an editor for formatted writing, with mentions and

@@ -14,7 +14,9 @@ controller.get("/users/:id", fn(ctx) {
 
 You don't build an API or a client-side router. The first visit gets a
 full HTML page, and the Inertia client turns every later link and form into
-a JSON request that the same handler answers.
+a JSON request that the same handler answers. `examples/inertia` is a
+working React app with server rendering, a form, infinite scroll and a live
+prop.
 
 Add it to your project:
 
@@ -327,14 +329,15 @@ live prop after a dropped connection so nothing is missed.
 
 ## Forms and validation
 
-Post forms with Inertia's `useForm` or `<Form>`, validate with `howdy/form`
-and `howdy/validate` as usual, and send the browser back with the errors,
-the way Laravel's `back()->withErrors()` does:
+Post forms with Inertia's `useForm` or `<Form>`, which send JSON, read
+them with `howdy/body` and validate with `howdy/validate` as usual, and send
+the browser back with the errors, the way Laravel's `back()->withErrors()`
+does:
 
 ```gleam
 controller.post("/users", fn(ctx) {
-  use fields <- form.read(ctx)
-  case new_user(fields) {
+  use input <- body.json(ctx, new_user_decoder())
+  case validate_user(input) {
     Ok(user) -> {
       create_user(db, user)
       inertia.redirect(ctx, to: "/users")
@@ -351,6 +354,10 @@ Errors for a form posted with `errorBag: "signup"` arrive under
 `errors.signup`. `inertia.with_error(res, ctx, field: "email", message:
 ...)` adds one already in words, for errors the validator doesn't know
 about, such as a wrong password.
+
+A form with a file in it is sent as `multipart/form-data` instead. Read
+that one with `form.read_with` and limits that accept the files, as in
+`howdy/form`.
 
 Errors and flash messages travel in cookies signed with the `Flash` passed
 to `inertia.flash`, and are shown once. Errors are in English unless

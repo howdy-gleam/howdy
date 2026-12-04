@@ -592,7 +592,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        example: [simple, guards, chat, live, remote, admin, openapi, gallery, notifications, i18n]
+        example: [simple, guards, chat, live, remote, admin, openapi, gallery, notifications, i18n, inertia]
     defaults:
       run:
         working-directory: examples/${{ matrix.example }}
@@ -634,6 +634,29 @@ jobs:
             sleep 1
           done
           node browser_test/run.mjs || { cat /tmp/notifications.log; exit 1; }
+      # React pages in headless Chrome against a production build with the
+      # server renderer: hydration, forms, infinite scroll, live props and
+      # the reload after a deploy.
+      - if: matrix.example == 'inertia'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: examples/inertia/package-lock.json
+      - if: matrix.example == 'inertia'
+        name: Browser test (CDP)
+        env:
+          CHROMIUM: google-chrome
+        run: |
+          npm ci
+          npm run build
+          nohup npm run ssr > /tmp/inertia-ssr.log 2>&1 &
+          nohup gleam run > /tmp/inertia.log 2>&1 &
+          for i in $(seq 1 60); do
+            curl -sf -o /dev/null http://127.0.0.1:8794/up/ssr && break
+            sleep 1
+          done
+          node browser_test/run.mjs || { cat /tmp/inertia.log /tmp/inertia-ssr.log; exit 1; }
 
   auth:
     runs-on: ubuntu-latest
