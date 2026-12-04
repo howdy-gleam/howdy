@@ -123,6 +123,10 @@ async function newPage(browser) {
     if (message.method === 'Runtime.exceptionThrown') errors.push(message.params.exceptionDetails.exception?.description || message.params.exceptionDetails.text);
   });
   await send('Page.enable');
+  // Headless Chromium can leave a tab hidden, and pages hold back work
+  // while hidden, such as Inertia's live reloads. Each test's page acts as
+  // the focused, visible one.
+  await send('Emulation.setFocusEmulationEnabled', { enabled: true });
   await send('Runtime.enable');
   await send('Page.addScriptToEvaluateOnNewDocument', { source: HELPERS });
   await send('Emulation.setDeviceMetricsOverride', { width: 1024, height: 768, deviceScaleFactor: 1, mobile: false });

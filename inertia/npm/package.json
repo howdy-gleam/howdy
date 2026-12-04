@@ -1,0 +1,33 @@
+{
+  "name": "@howdy/inertia",
+  "version": "1.0.0",
+  "description": "The browser side of howdy_inertia: a Vite plugin and the live props transport for Inertia.js apps with a Gleam backend",
+  "license": "Apache-2.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/howdy-gleam/howdy.git",
+    "directory": "inertia/npm"
+  },
+  "keywords": ["inertia", "inertiajs", "vite", "gleam", "howdy"],
+  "exports": {
+    ".": {
+      "types": "./live.d.ts",
+      "default": "./live.js"
+    },
+    "./vite": {
+      "types": "./vite.d.ts",
+      "default": "./vite.js"
+    }
+  },
+  "files": ["live.js", "live.d.ts", "vite.js", "vite.d.ts", "README.md", "LICENSE"],
+  "peerDependencies": {
+    "vite": "^7.0.0 || ^8.0.0"
+  },
+  "peerDependenciesMeta": {
+    "vite": { "optional": true }
+  },
+  "scripts": {
+    "test": "node --test test/"
+  }
+}

@@ -240,113 +240,39 @@ needs `authorize` to agree. It runs with the request that opened the
 socket, so it sees that request's cookies and guard. Broadcasts reach
 sockets on every connected node.
 
-In the browser, save this transport as `assets/howdy-live.js`:
-
-```js
-// Live props over a howdy WebSocket: pass `live: howdyLive()` to createInertiaApp.
-export function howdyLive(url = '/inertia/live') {
-  const channels = new Map()
-  const statusListeners = new Set()
-  let socket = null
-  let socketId = null
-  let connected = false
-  let retries = 0
-
-  const keyOf = (channel) => `${channel.type}:${channel.name}`
-  const send = (message) => {
-    if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message))
-  }
-  const subscribe = ({ name, type }) => send({ type: 'subscribe', channel: { name, type } })
-  const setConnected = (value) => {
-    connected = value
-    statusListeners.forEach((listener) => listener(value))
-  }
-
-  function connect() {
-    const target = new URL(url, globalThis.location?.href)
-    if (target.protocol === 'http:') target.protocol = 'ws:'
-    if (target.protocol === 'https:') target.protocol = 'wss:'
-    socket = new WebSocket(target)
-    socket.onmessage = ({ data }) => {
-      const message = JSON.parse(data)
-      if (message.type === 'connected') {
-        socketId = message.socketId
-        retries = 0
-        channels.forEach(({ channel }) => subscribe(channel))
-        setConnected(true)
-      } else if (message.type === 'event') {
-        channels.get(message.channel)?.handlers.forEach((handler) => handler(message.payload))
-      } else if (message.type === 'rejected') {
-        console.warn(`Not allowed to listen on ${message.channel}`)
-      }
-    }
-    socket.onclose = () => {
-      socketId = null
-      if (connected) setConnected(false)
-      setTimeout(connect, Math.min(1000 * 2 ** retries++, 30000))
-    }
-  }
-
-  return {
-    socketId: () => socketId,
-    onStatusChange(listener) {
-      statusListeners.add(listener)
-      return () => statusListeners.delete(listener)
-    },
-    subscribeToChannel(channel, handler) {
-      if (!socket) connect()
-      const key = keyOf(channel)
-      let entry = channels.get(key)
-      if (!entry) {
-        entry = { channel, handlers: new Set() }
-        channels.set(key, entry)
-        subscribe(channel)
-      }
-      entry.handlers.add(handler)
-      return () => {
-        entry.handlers.delete(handler)
-        if (entry.handlers.size === 0) {
-          channels.delete(key)
-          send({ type: 'unsubscribe', channel: { name: channel.name, type: channel.type } })
-        }
-      }
-    },
-  }
-}
-```
-
-and pass it to Inertia:
+In the browser, pass the transport from the `@howdy/inertia` npm package
+to Inertia. `init` sets this up:
 
 ```tsx
 import { createInertiaApp } from '@inertiajs/react'
-import { howdyLive } from './howdy-live'
+import { howdyLive } from '@howdy/inertia'
 
 createInertiaApp({ pages: './Pages', live: howdyLive() })
 ```
 
+`howdyLive('/live')` connects to a socket mounted elsewhere.
 It connects on the first live prop, reconnects by itself, and reloads every
 live prop after a dropped connection so nothing is missed.
 
 ## Forms and validation
 
 Post forms with Inertia's `useForm` or `<Form>`, which send JSON, read
-them with `howdy/body` and validate with `howdy/validate` as usual, and send
-the browser back with the errors, the way Laravel's `back()->withErrors()`
-does:
+them with `howdy/body` and validate with `howdy/validate` as usual.
+`inertia.validate` goes on with a valid input, or sends the browser back
+with the errors, the way Laravel's `back()->withErrors()` does:
 
 ```gleam
 controller.post("/users", fn(ctx) {
   use input <- body.json(ctx, new_user_decoder())
-  case validate_user(input) {
-    Ok(user) -> {
-      create_user(db, user)
-      inertia.redirect(ctx, to: "/users")
-      |> flash.put(app_flash, flash.Success, "User created")
-    }
-    Error(errors) -> inertia.back(ctx) |> inertia.with_errors(ctx, errors)
-  }
+  use user <- inertia.validate(ctx, validate_user(input))
+  create_user(db, user)
+  inertia.redirect(ctx, to: "/users")
+  |> flash.put(app_flash, flash.Success, "User created")
 })
 ```
+
+That is `inertia.back(ctx) |> inertia.with_errors(ctx, errors)` for an
+invalid input, which a handler can also call itself.
 
 The page the browser lands on gets the errors as its `errors` prop, the
 first one for each field, which `useForm` shows as `form.errors.email`.
@@ -372,6 +298,36 @@ to `inertia.flash`, and are shown once. Errors are in English unless
 Flash messages put with `flash.put` reach the page as Inertia flash data.
 Read them with `usePage().flash.messages`, a list of `{ level, text }`.
 
+### Live validation
+
+A form can check each field on the server as it is filled in, before it is
+submitted, with the same validator: Laravel's Precognition. Give `useForm`
+the method and URL, and validate a field when it is left:
+
+```tsx
+const form = useForm('post', '/users', { name: '', email: '' })
+
+<input
+  value={form.data.email}
+  onChange={(e) => form.setData('email', e.target.value)}
+  onBlur={() => form.validate('email')}
+/>
+{form.errors.email && <p>{form.errors.email}</p>}
+```
+
+`inertia.validate` answers these requests on its own. It runs the
+validator, never the rest of the handler, so nothing is saved, and answers
+`204` when the fields are valid or `422` with their errors. Only the
+fields the form asks about are reported, so errors don't appear for fields
+not yet filled in. Names such as `items.*.name` match every item. A route
+the form validates against must use `inertia.validate`; the client says
+so in the console when it doesn't.
+
+The form sends all its data each time, so the decoder sees the same
+input as on submit. An input the decoder rejects, such as text where it
+expects a number, gets a `400` rather than an error for the field, so
+decode loosely and leave the checks to the validator.
+
 ## Redirects
 
 - `inertia.redirect(ctx, to: "/users")` redirects within the app.
@@ -383,56 +339,49 @@ Read them with `usePage().flash.messages`, a list of `{ level, text }`.
 
 ## The frontend
 
+`init` sets up the frontend in an existing Gleam project, for React, Vue
+or Svelte:
+
+```sh
+gleam run -m howdy/inertia/init react     # or vue, or svelte
+npm install
+```
+
+It writes `package.json`, `vite.config.js`, a `tsconfig.json`, the entry
+file and a first page under `assets/`, and adds what Vite builds to
+`.gitignore`. Files that already exist are left alone, and it prints the
+Gleam to add to the app.
+
 The Gleam side only needs to know where Vite builds to and whether its
-dev server is running. Add this small plugin to `vite.config.js`, next to
-Inertia's own `@inertiajs/vite`. It builds into `priv/static/build` with a
-manifest, builds the server-side renderer into `priv/ssr`, and writes the
-dev server's address to `priv/hot` while `vite` runs:
+dev server is running. The Vite plugin from the `@howdy/inertia` npm
+package takes care of that, next to Inertia's own `@inertiajs/vite`. It
+builds into `priv/static/build` with a manifest, builds the server-side
+renderer into `priv/ssr` as one file that runs without `node_modules`, and
+writes the dev server's address to `priv/hot` while `vite` runs:
 
 ```js
 // vite.config.js
 import { defineConfig } from 'vite'
+import howdy from '@howdy/inertia/vite'
 import inertia from '@inertiajs/vite'
 import react from '@vitejs/plugin-react' // or vue() / svelte()
-import fs from 'node:fs'
-
-function howdy({ input, hotFile = 'priv/hot', outDir = 'priv/static/build', ssrOutDir = 'priv/ssr', base = '/build/', port = 5173 }) {
-  return {
-    name: 'howdy',
-    config: (_, { command, isSsrBuild }) => ({
-      base: command === 'build' ? base : '/',
-      server: { port, strictPort: true, origin: `http://localhost:${port}` },
-      build: isSsrBuild
-        ? { outDir: ssrOutDir, emptyOutDir: true }
-        : { manifest: true, outDir, emptyOutDir: true, rollupOptions: { input } },
-      // The server bundle carries its dependencies, so it runs without node_modules.
-      ...(isSsrBuild ? { ssr: { noExternal: true } } : {}),
-    }),
-    configureServer(server) {
-      server.httpServer?.once('listening', () => fs.writeFileSync(hotFile, `http://localhost:${port}`))
-      process.on('exit', () => fs.rmSync(hotFile, { force: true }))
-      process.on('SIGINT', () => process.exit())
-      process.on('SIGTERM', () => process.exit())
-    },
-  }
-}
 
 export default defineConfig({
   plugins: [howdy({ input: 'assets/app.tsx' }), inertia({ ssr: 'assets/app.tsx' }), react()],
 })
 ```
 
-Install `vite`, `@inertiajs/vite`, the framework's Vite plugin and its
-Inertia adapter (`@inertiajs/react`, `@inertiajs/vue3` or
-`@inertiajs/svelte`). Add `priv/hot`, `priv/static/build` and `priv/ssr`
-to `.gitignore`. The entry file boots Inertia, and `@inertiajs/vite` finds
-the pages under `Pages`:
+`howdy()` takes `hotFile`, `outDir`, `ssrOutDir`, `base` and `port` to
+change those places; change them in the Gleam configuration too, with
+`inertia.hot_file` and `inertia.build`. The entry file boots Inertia, and
+`@inertiajs/vite` finds the pages under `Pages`:
 
 ```tsx
 // assets/app.tsx
 import { createInertiaApp } from '@inertiajs/react' // or '@inertiajs/vue3' / '@inertiajs/svelte'
+import { howdyLive } from '@howdy/inertia'
 
-createInertiaApp({ pages: './Pages' })
+createInertiaApp({ pages: './Pages', live: howdyLive() })
 ```
 
 A page is an ordinary component that takes its props:
@@ -446,7 +395,8 @@ export default function Show({ user }: { user: { name: string } }) {
 
 In development run `npx vite` next to the app. Pages load from the dev
 server with hot module replacement, and stop doing so when it stops. For
-a release run `npx vite build`. Pages then load the hashed files named in
+a release run `npm run build`, which `init` sets to build the assets and
+the renderer. Pages then load the hashed files named in
 the build's manifest, and the manifest's hash becomes the asset version, so
 open tabs reload when you deploy new assets.
 
@@ -470,8 +420,8 @@ For a release, build the renderer as well as the assets, and run it next
 to the app:
 
 ```sh
-npx vite build && npx vite build --ssr
-node priv/ssr/app.js
+npm run build   # vite build && vite build --ssr
+npm run ssr     # node priv/ssr/app.js
 ```
 
 It listens on `http://127.0.0.1:13714`, where `inertia.ssr` expects it.
@@ -535,21 +485,75 @@ escapes it, and yours should too if it may contain `<` or `&`.
 
 ## Testing
 
-Test handlers with `howdy/testing` like any other route. Send the
-`x-inertia: true` header to get the page object as JSON:
+Send requests through the app with `howdy/testing` as for any other route,
+then read the page with `howdy/inertia/testing`, the way Laravel's
+`assertInertia` does. `page` reads the page of a first visit's HTML or of
+an Inertia visit's JSON, and fails the test, saying what came back
+instead, when the response is a redirect or an error:
 
 ```gleam
-let res =
-  testing.get("/users/1")
-  |> testing.header("x-inertia", "true")
-  |> testing.send(app)
+import howdy/inertia/testing as inertia_testing
+import howdy/testing
 
-let assert Ok(name) =
-  testing.json(res, decode.at(["props", "user", "name"], decode.string))
+pub fn shows_a_user_test() {
+  let page =
+    testing.get("/users/1")
+    |> testing.send(app())
+    |> inertia_testing.page
+
+  assert page.component == "Users/Show"
+  assert inertia_testing.prop(page, "user.name", decode.string) == Ok("Ann")
+  assert inertia_testing.prop(page, "user.roles.0", decode.string) == Ok("admin")
+  assert !inertia_testing.has(page, "stats")
+}
 ```
+
+Dots in a prop's path go into objects and numbers into lists. `page.props`
+holds every prop by name, and `page.object` the whole page object, for
+anything else in it.
+
+Deferred props load the way the browser loads them, with a partial reload:
+
+```gleam
+assert inertia_testing.deferred(page) == ["stats"]
+let page =
+  inertia_testing.reload(page, only: inertia_testing.deferred(page))
+  |> testing.send(app)
+  |> inertia_testing.page
+assert inertia_testing.prop(page, "stats.users", decode.int) == Ok(3)
+```
+
+A form post is a visit `from` the page it was posted on, and `follow` makes
+the request the browser makes after the redirect, carrying the error and
+flash cookies:
+
+```gleam
+pub fn rejects_a_blank_name_test() {
+  let app = app()
+  let form =
+    testing.get("/users/new") |> testing.send(app) |> inertia_testing.page
+
+  let res =
+    testing.post("/users", json.object([#("name", json.string(""))]))
+    |> inertia_testing.from(form)
+    |> testing.send(app)
+  let page =
+    inertia_testing.follow(res)
+    |> inertia_testing.from(form)
+    |> testing.send(app)
+    |> inertia_testing.page
+
+  assert page.component == "Users/New"
+  assert inertia_testing.errors(page) == [#("name", "must not be empty")]
+}
+```
+
+`inertia_testing.flash(page)` lists the page's flash messages. `follow`
+carries only the cookies the response set, so add a session cookie of the
+original request again with `testing.cookie`.
 
 ## What is not supported yet
 
-Precognition is not supported yet. Neither are presence and encrypted
-channels for live props, or deferred and optional once or scroll props. A partial reload that asks for a nested prop such as
+Presence and encrypted channels for live props are not supported yet,
+and neither are deferred and optional once or scroll props. A partial reload that asks for a nested prop such as
 `auth.user` gets the whole of `auth`.

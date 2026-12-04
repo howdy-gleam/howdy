@@ -204,14 +204,12 @@ fn create_contact(
 ) -> Response(Content) {
   // useForm posts JSON.
   use input <- body.json(ctx, contact_decoder())
-  case validate_contact(input) {
-    Ok(contact) -> {
-      actor.send(store, AddContact(contact))
-      inertia.redirect(ctx, to: "/contacts")
-      |> flash.put(messages, flash.Success, "Saved " <> contact.name)
-    }
-    Error(errors) -> inertia.back(ctx) |> inertia.with_errors(ctx, errors)
-  }
+  // Back to the form with the errors, or, while the form is being filled
+  // in, just whether the fields are valid so far.
+  use contact <- inertia.validate(ctx, validate_contact(input))
+  actor.send(store, AddContact(contact))
+  inertia.redirect(ctx, to: "/contacts")
+  |> flash.put(messages, flash.Success, "Saved " <> contact.name)
 }
 
 // -- The store ---------------------------------------------------------------

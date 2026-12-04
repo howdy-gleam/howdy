@@ -91,6 +91,27 @@ await run(
       equal(await page.evaluate(`document.querySelector('.flash')`), null, 'no flash after a reload');
     },
 
+    async 'a form checks each field on the server as it is filled in'(page) {
+      const before = await (await fetch(`${BASE}/contacts`)).text()
+      await page.goto('/contacts/new')
+      await page.focus('#email')
+      await page.type('not an email')
+      // Leaving the field asks the server, without submitting.
+      await page.focus('#name')
+      await page.until(`${text('#email-error')} === 'must be a valid email address'`)
+      equal(await page.evaluate(text('#name-error')), undefined, 'no error for a field not yet left')
+      equal(await page.evaluate('location.pathname'), '/contacts/new', 'still on the form')
+
+      await page.focus('#email')
+      await page.evaluate(`document.querySelector('#email').select()`)
+      await page.type('bo@example.com')
+      await page.focus('#name')
+      await page.until(`${text('#email-ok')} === 'Looks good' && !document.querySelector('#email-error')`)
+
+      // Checking saved nothing.
+      equal(await (await fetch(`${BASE}/contacts`)).text(), before, 'no contact saved')
+    },
+
     async 'an order shows status changes made elsewhere, live'(page) {
       await setStatus('placed');
       await page.goto('/orders/1');

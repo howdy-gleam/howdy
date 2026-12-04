@@ -1,13 +1,16 @@
 import gleam/bit_array
+import gleam/dict
 import gleam/dynamic/decode
 import gleam/http/response
 import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
+import gleam/result
 import gleam/string
 import gleeunit
 import howdy
+import howdy/body
 import howdy/content
 import howdy/controller
 import howdy/flash
@@ -17,6 +20,7 @@ import howdy/inertia/live
 import howdy/problem
 import howdy/service
 import howdy/testing
+import howdy/validate
 import howdy/websocket/channel
 import simplifile
 
@@ -994,4 +998,165 @@ pub fn broadcast_to_others_test() {
       <> id
       <> "\"}}}",
     )
+}
+
+// -- Precognition ------------------------------------------------------------
+
+type Signup {
+  Signup(email: String, age: Int, items: List(String))
+}
+
+fn signup_app() -> howdy.App {
+  let config = config() |> inertia.flash(app_flash())
+  howdy.new()
+  |> howdy.middleware(inertia.middleware(config))
+  |> howdy.controller(
+    controller.new("/")
+    |> controller.post("/signups", fn(ctx) {
+      let decoder = {
+        use email <- decode.optional_field("email", "", decode.string)
+        use age <- decode.optional_field("age", 0, decode.int)
+        use items <- decode.optional_field(
+          "items",
+          [],
+          decode.list(decode.string),
+        )
+        decode.success(Signup(email:, age:, items:))
+      }
+      use input <- body.json(ctx, decoder)
+      let result = {
+        use email <- validate.field("email", input.email, [validate.email()])
+        use age <- validate.field("age", input.age, [validate.min(13)])
+        let item_errors =
+          list.index_map(input.items, fn(item, index) {
+            case item {
+              "" ->
+                Error(service.FieldError(
+                  "items." <> int.to_string(index) <> ".name",
+                  problem.Blank,
+                ))
+              _ -> Ok(item)
+            }
+          })
+          |> list.filter_map(fn(result) {
+            case result {
+              Error(error) -> Ok(error)
+              Ok(_) -> Error(Nil)
+            }
+          })
+        case item_errors {
+          [] -> validate.ok(Signup(email:, age:, items: input.items))
+          errors -> Error(errors)
+        }
+      }
+      use signup <- inertia.validate(ctx, result)
+      // Only a real submit gets here.
+      inertia.redirect(ctx, to: "/welcome/" <> signup.email)
+    }),
+  )
+}
+
+fn signup(fields: List(#(String, json.Json))) {
+  testing.post("/signups", json.object(fields))
+  |> testing.header("referer", "http://localhost/signup")
+}
+
+fn precognitive(req) {
+  req |> testing.header("precognition", "true")
+}
+
+fn good() {
+  [#("email", json.string("ann@example.com")), #("age", json.int(30))]
+}
+
+pub fn precognition_answers_valid_input_with_204_test() {
+  let res = signup(good()) |> precognitive |> testing.send(signup_app())
+
+  assert res.status == 204
+  assert response.get_header(res, "precognition") == Ok("true")
+  assert response.get_header(res, "precognition-success") == Ok("true")
+  assert response.get_header(res, "vary") == Ok("Precognition, X-Inertia")
+  assert testing.cookies(res) == []
+}
+
+pub fn precognition_answers_invalid_input_with_422_test() {
+  let res =
+    signup([#("email", json.string("nope")), #("age", json.int(9))])
+    |> precognitive
+    |> testing.send(signup_app())
+
+  assert res.status == 422
+  assert response.get_header(res, "precognition") == Ok("true")
+  assert response.get_header(res, "precognition-success") == Error(Nil)
+  let errors =
+    decode.at(
+      ["errors"],
+      decode.dict(decode.string, decode.list(decode.string)),
+    )
+  let assert Ok(errors) = testing.json(res, errors)
+  assert dict.to_list(errors)
+    |> list.sort(fn(a, b) { string.compare(a.0, b.0) })
+    == [
+      #("age", ["must be at least 13"]),
+      #("email", ["must be a valid email address"]),
+    ]
+  // Nothing is kept for a page to show later.
+  assert testing.cookies(res) == []
+}
+
+pub fn precognition_checks_only_the_fields_asked_about_test() {
+  let bad = [#("email", json.string("nope")), #("age", json.int(9))]
+  let only = fn(fields) {
+    signup(bad)
+    |> precognitive
+    |> testing.header("precognition-validate-only", fields)
+    |> testing.send(signup_app())
+  }
+
+  let res = only("age")
+  assert res.status == 422
+  let assert Ok(fields) =
+    testing.json(
+      res,
+      decode.at(["errors"], decode.dict(decode.string, decode.dynamic)),
+    )
+  assert dict.keys(fields) == ["age"]
+
+  // The email is wrong too, but the form has not asked about it yet.
+  assert only("name").status == 204
+}
+
+pub fn precognition_matches_wildcard_fields_test() {
+  let res =
+    signup([#("items", json.array(["a", ""], json.string)), ..good()])
+    |> precognitive
+    |> testing.header("precognition-validate-only", "email,items.*.name")
+    |> testing.send(signup_app())
+
+  assert res.status == 422
+  let assert Ok(fields) =
+    testing.json(
+      res,
+      decode.at(["errors"], decode.dict(decode.string, decode.dynamic)),
+    )
+  assert dict.keys(fields) == ["items.1.name"]
+}
+
+pub fn submitting_invalid_input_goes_back_with_errors_test() {
+  let res =
+    signup([#("email", json.string("nope")), #("age", json.int(30))])
+    |> visit
+    |> testing.send(signup_app())
+
+  assert res.status == 302
+  assert response.get_header(res, "location") == Ok("/signup")
+  assert list.key_find(testing.cookies(res), "howdy_inertia_errors")
+    |> result.is_ok
+}
+
+pub fn submitting_valid_input_runs_the_handler_test() {
+  let res = signup(good()) |> visit |> testing.send(signup_app())
+
+  assert res.status == 302
+  assert response.get_header(res, "location") == Ok("/welcome/ann@example.com")
 }

@@ -1,4 +1,9 @@
-// Live props over a howdy WebSocket: pass `live: howdyLive()` to createInertiaApp.
+// Live props over a howdy WebSocket, from `live.socket` in howdy/inertia/live.
+// Pass it to Inertia: `createInertiaApp({ pages: "./Pages", live: howdyLive() })`.
+//
+// It connects on the first live prop, reconnects with backoff after a
+// dropped connection and listens on every channel again; Inertia then
+// reloads the live props, so nothing is missed.
 export function howdyLive(url = '/inertia/live') {
   const channels = new Map()
   const statusListeners = new Set()

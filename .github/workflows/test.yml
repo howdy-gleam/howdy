@@ -546,6 +546,18 @@ jobs:
       - run: $GITHUB_WORKSPACE/scripts/ci-deps.sh
       - run: gleam test
       - run: gleam format --check src test
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      # The npm package: the Vite plugin and the live props transport.
+      - run: npm test
+        working-directory: inertia/npm
+      # `init` for React, Vue and Svelte: what it writes builds, renders on
+      # the server and hydrates in headless Chrome.
+      - name: init smoke test
+        env:
+          CHROMIUM: google-chrome
+        run: init_test/smoke.sh
 
   admin:
     runs-on: ubuntu-latest

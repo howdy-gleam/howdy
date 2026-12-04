@@ -1271,6 +1271,118 @@ pub fn with_error(
   put_errors(res, ctx, require_state("inertia.with_error"), [#(field, message)])
 }
 
+/// Go on with a valid input, or send the browser back to the form with the
+/// errors, as `back` and `with_errors` do. It also answers Precognition,
+/// the live validation of `useForm(...).withPrecognition(...)`:
+///
+/// ```gleam
+/// controller.post("/users", fn(ctx) {
+///   use input <- body.json(ctx, new_user_decoder())
+///   use user <- inertia.validate(ctx, validate_user(input))
+///   create_user(db, user)
+///   inertia.redirect(ctx, to: "/users")
+/// })
+/// ```
+///
+/// A Precognition request only asks whether the input is valid, as the
+/// user types, so `next` never runs for one and nothing is saved. It gets
+/// a `204` when the input is valid, or a `422` with the errors, only for
+/// the fields the form asked about.
+pub fn validate(
+  ctx: GuardedContext(guarded),
+  result: validate.Result(a),
+  next: fn(a) -> Response(Content),
+) -> Response(Content) {
+  case precognitive(ctx.request), result {
+    True, result -> precognition(ctx, result)
+    False, Ok(value) -> next(value)
+    False, Error(errors) -> back(ctx) |> with_errors(ctx, errors)
+  }
+}
+
+fn precognitive(req: Request(body)) -> Bool {
+  request.get_header(req, "precognition") == Ok("true")
+}
+
+fn precognition(
+  ctx: GuardedContext(guarded),
+  result: validate.Result(a),
+) -> Response(Content) {
+  let errors = case result {
+    Ok(_) -> []
+    Error(errors) -> errors
+  }
+  let errors = case
+    request.get_header(ctx.request, "precognition-validate-only")
+  {
+    Ok(only) -> {
+      let only =
+        string.split(only, ",")
+        |> list.map(string.trim)
+        |> list.filter(fn(field) { field != "" })
+      list.filter(errors, fn(error) {
+        list.any(only, fn(pattern) { field_matches(pattern, error.field) })
+      })
+    }
+    Error(Nil) -> errors
+  }
+  let res = case errors {
+    [] ->
+      response.new(204)
+      |> response.set_body(content.Empty)
+      |> response.set_header("precognition-success", "true")
+    errors -> {
+      let messages =
+        require_state("inertia.validate").config.messages(ctx.request)
+      let by_field =
+        list.fold(errors, [], fn(fields, error) {
+          let message = problem.message(error.problem, messages)
+          case list.key_find(fields, error.field) {
+            Ok(previous) ->
+              list.key_set(fields, error.field, [message, ..previous])
+            Error(Nil) -> [#(error.field, [message]), ..fields]
+          }
+        })
+        |> list.reverse
+        |> list.map(fn(field) { #(field.0, list.reverse(field.1)) })
+      let message = case by_field {
+        [#(field, [first, ..]), ..] -> field <> " " <> first
+        _ -> "The given data was invalid."
+      }
+      response.new(422)
+      |> response.set_header("content-type", "application/json; charset=utf-8")
+      |> response.set_body(content.Text(
+        json.object([
+          #("message", json.string(message)),
+          #(
+            "errors",
+            json.object(
+              list.map(by_field, fn(field) {
+                #(field.0, json.array(field.1, json.string))
+              }),
+            ),
+          ),
+        ])
+        |> json.to_string,
+      ))
+    }
+  }
+  res
+  |> response.set_header("precognition", "true")
+  |> response.set_header("vary", "Precognition")
+}
+
+/// Whether a field the form asks about, such as `items.*.name`, names
+/// `field`, such as `items.0.name`.
+fn field_matches(pattern: String, field: String) -> Bool {
+  let segments = fn(path) { string.split(path, ".") }
+  let pattern = segments(pattern)
+  let field = segments(field)
+  list.length(pattern) == list.length(field)
+  && list.zip(pattern, field)
+  |> list.all(fn(pair) { pair.0 == "*" || pair.0 == pair.1 })
+}
+
 fn put_errors(
   res: Response(Content),
   ctx: GuardedContext(guarded),

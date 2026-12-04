@@ -7,7 +7,13 @@ router.
 
 ```sh
 gleam add howdy_inertia@1
+gleam run -m howdy/inertia/init react     # or vue, or svelte
+npm install
 ```
+
+`init` writes the Vite config, the entry file and a first page, using the
+Vite plugin and live props transport from the
+[`@howdy/inertia`](https://github.com/howdy-gleam/howdy/blob/v1.0.1/inertia/npm/README.md) npm package.
 
 ## Set it up once
 
@@ -51,20 +57,36 @@ same way.
 ## Forms
 
 ```gleam
-case new_user(fields) {
-  Ok(user) ->
-    inertia.redirect(ctx, to: "/users")
-    |> flash.put(app_flash, flash.Success, "User created")
-  Error(errors) -> inertia.back(ctx) |> inertia.with_errors(ctx, errors)
-}
+controller.post("/users", fn(ctx) {
+  use input <- body.json(ctx, new_user_decoder())
+  use user <- inertia.validate(ctx, validate_user(input))
+  create_user(db, user)
+  inertia.redirect(ctx, to: "/users")
+  |> flash.put(app_flash, flash.Success, "User created")
+})
 ```
 
 The page the browser returns to gets the errors as its `errors` prop,
-which `useForm` shows, and the flash messages as Inertia flash data.
+which `useForm` shows, and the flash messages as Inertia flash data. The
+same handler validates fields as they are filled in, for
+`useForm('post', '/users', ...)` and `form.validate('email')`, the way
+Laravel's Precognition does.
 
 The middleware handles the rest of the protocol: asset version checks,
 `303` redirects after `PUT`, `PATCH` and `DELETE`, and `Vary: X-Inertia`.
 It targets the Inertia v3 client.
+
+## Testing
+
+`howdy/inertia/testing` reads the page a response renders, as Laravel's
+`assertInertia` does:
+
+```gleam
+let page = testing.get("/users/1") |> testing.send(app) |> inertia_testing.page
+
+assert page.component == "Users/Show"
+assert inertia_testing.prop(page, "user.name", decode.string) == Ok("Ann")
+```
 
 ## Server-side rendering
 

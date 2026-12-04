@@ -1,0 +1,55 @@
+# @howdy/inertia
+
+The browser side of [howdy_inertia](https://github.com/howdy-gleam/howdy/blob/v1.0.1/inertia/README.md), for
+[Inertia.js](https://inertiajs.com) apps with a Gleam backend: a Vite
+plugin, and the transport for live props.
+
+```sh
+npm install --save-dev @howdy/inertia
+```
+
+`gleam run -m howdy/inertia/init react` (or `vue`, or `svelte`) sets all
+of this up.
+
+## The Vite plugin
+
+```js
+// vite.config.js
+import { defineConfig } from 'vite'
+import howdy from '@howdy/inertia/vite'
+import inertia from '@inertiajs/vite'
+import react from '@vitejs/plugin-react'
+
+export default defineConfig({
+  plugins: [howdy({ input: 'assets/app.tsx' }), inertia({ ssr: 'assets/app.tsx' }), react()],
+})
+```
+
+It builds the assets into `priv/static/build` with a manifest, builds the
+server-side renderer into `priv/ssr` as one file that runs without
+`node_modules`, and writes the dev server's address to `priv/hot` while
+`vite` runs, which is how the Gleam app knows to load from it. Options:
+
+| Option      | Default             |
+|-------------|---------------------|
+| `input`     | required            |
+| `hotFile`   | `priv/hot`          |
+| `outDir`    | `priv/static/build` |
+| `ssrOutDir` | `priv/ssr`          |
+| `base`      | `/build/`           |
+| `port`      | `5173`              |
+
+Change one here and in the Gleam configuration together.
+
+## Live props
+
+```js
+import { createInertiaApp } from '@inertiajs/react'
+import { howdyLive } from '@howdy/inertia'
+
+createInertiaApp({ pages: './Pages', live: howdyLive() })
+```
+
+It talks to the socket `live.socket` from `howdy/inertia/live` serves, at
+`/inertia/live` unless given another path. It connects on the first live
+prop and reconnects by itself.
