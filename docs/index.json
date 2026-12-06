@@ -112,6 +112,11 @@
           "description": "Read JSON bodies, HTML forms and file uploads with howdy/body and howdy/form, validate the input, and report every field error."
         },
         {
+          "slug": "schemas",
+          "title": "Schemas",
+          "description": "Describe a JSON value once and get its decoder, its encoder, its JSON Schema and TypeScript types for the frontend."
+        },
+        {
           "slug": "conditional-requests",
           "title": "Conditional requests",
           "description": "Answer 304 Not Modified when the client already has the current version, refuse writes to an old version with 412, and choose who may cache a response."

@@ -38,8 +38,15 @@ server-side renderer into `priv/ssr` as one file that runs without
 | `ssrOutDir` | `priv/ssr`          |
 | `base`      | `/build/`           |
 | `port`      | `5173`              |
+| `types`     | none                |
 
 Change one here and in the Gleam configuration together.
+
+`types` names the Gleam module that writes the typed pages' TypeScript
+with `howdy/inertia/typed`, such as `'app/inertia_types'`. While `vite`
+runs, the plugin runs it at the start and after each change to a `.gleam`
+file under `src/`, so the types follow the declarations; compile errors
+show in Vite's log.
 
 ## Live props
 

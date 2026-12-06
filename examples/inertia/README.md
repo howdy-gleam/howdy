@@ -24,6 +24,12 @@ It listens on 127.0.0.1:8794. Open <http://localhost:8794>.
 - **Contacts** posts a form with `useForm`. Leave it empty to see the
   errors, which `inertia.with_errors` sends back; fill it in to see the
   flash message.
+- The contacts list and the shared `app` prop are **typed**: declared with
+  schemas in `src/howdy_inertia_example/pages.gleam`, sent with
+  `howdy/inertia/typed`, and typed in React by `assets/types/inertia.d.ts`,
+  which `gleam run -m howdy_inertia_example/inertia_types` writes; `npx
+  vite` rewrites it as the declarations change. `npm run typecheck` checks
+  the pages against it.
 
 To run it as a release would, with the built assets and the server
 renderer:

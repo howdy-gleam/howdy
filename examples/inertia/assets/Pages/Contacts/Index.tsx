@@ -1,9 +1,10 @@
 import { Head, Link } from '@inertiajs/react'
 import Layout from '../../Layout'
+import type { ContactsIndexProps } from '../../types/inertia'
 
-type Contact = { name: string; email: string }
-
-export default function Index({ contacts }: { contacts: Contact[] }) {
+// ContactsIndexProps is written from the page's declaration in
+// src/howdy_inertia_example/pages.gleam.
+export default function Index({ contacts }: ContactsIndexProps) {
   return (
     <Layout title="Contacts">
       <Head title="Contacts" />

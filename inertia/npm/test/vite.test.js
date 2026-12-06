@@ -53,3 +53,89 @@ test('writes the hot file while the dev server listens, and removes it on close'
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+// A stand-in for `gleam run`: records each run and finishes when told to.
+function fakeGleam() {
+  const runs = []
+  const spawn = (command, args, options) => {
+    const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() })
+    runs.push({ command, args, options, child })
+    return child
+  }
+  const finish = (index, code, output = '') => {
+    runs[index].child.stdout.emit('data', output)
+    runs[index].child.emit('close', code)
+  }
+  return { runs, spawn, finish }
+}
+
+function devServer() {
+  const logged = []
+  const logger = { info: (text) => logged.push(['info', text]), error: (text) => logged.push(['error', text]) }
+  return { watcher: new EventEmitter(), config: { logger }, logged }
+}
+
+const tick = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms))
+
+test('writes the types at the start and after Gleam source changes', async () => {
+  const gleam = fakeGleam()
+  const plugin = howdy({ input: 'assets/app.tsx', types: 'app/inertia_types' }, { spawn: gleam.spawn, delay: 5 })
+  plugin.configResolved({ root: '/app' })
+  const server = devServer()
+  plugin.configureServer(server)
+
+  assert.equal(gleam.runs.length, 1)
+  assert.equal(gleam.runs[0].command, 'gleam')
+  assert.deepEqual(gleam.runs[0].args, ['run', '-m', 'app/inertia_types'])
+  assert.equal(gleam.runs[0].options.cwd, '/app')
+  gleam.finish(0, 0, '  wrote  assets/types/inertia.d.ts\n')
+  assert.deepEqual(server.logged, [['info', '[howdy] types wrote  assets/types/inertia.d.ts']])
+
+  // Only .gleam files under src/ count.
+  server.watcher.emit('change', '/app/assets/app.tsx')
+  server.watcher.emit('change', '/app/build/packages/howdy/src/howdy.gleam')
+  server.watcher.emit('change', '/app/test/app_test.gleam')
+  await tick()
+  assert.equal(gleam.runs.length, 1)
+
+  // A burst of changes is one run.
+  server.watcher.emit('change', '/app/src/app/pages.gleam')
+  server.watcher.emit('add', '/app/src/app/more.gleam')
+  await tick()
+  assert.equal(gleam.runs.length, 2)
+  gleam.finish(1, 0, '  unchanged  assets/types/inertia.d.ts\n')
+  assert.equal(server.logged.length, 1, 'nothing logged when unchanged')
+})
+
+test('a change while the types are written runs again once it finishes', async () => {
+  const gleam = fakeGleam()
+  const plugin = howdy({ input: 'assets/app.tsx', types: 'app/inertia_types' }, { spawn: gleam.spawn, delay: 5 })
+  plugin.configResolved({ root: '/app' })
+  const server = devServer()
+  plugin.configureServer(server)
+  // The first run is still going when a file changes.
+  server.watcher.emit('change', '/app/src/app/pages.gleam')
+  await tick()
+  assert.equal(gleam.runs.length, 1, 'waits for the run in progress')
+  gleam.finish(0, 0)
+  assert.equal(gleam.runs.length, 2, 'then runs again')
+})
+
+test('shows why writing the types failed', () => {
+  const gleam = fakeGleam()
+  const plugin = howdy({ input: 'assets/app.tsx', types: 'app/inertia_types' }, { spawn: gleam.spawn })
+  plugin.configResolved({ root: '/app' })
+  const server = devServer()
+  plugin.configureServer(server)
+  gleam.finish(0, 1, 'error: Unknown variable\n')
+  assert.equal(server.logged[0][0], 'error')
+  assert.match(server.logged[0][1], /gleam run -m app\/inertia_types failed:\nerror: Unknown variable/)
+})
+
+test('does not run anything without types', () => {
+  const gleam = fakeGleam()
+  const plugin = howdy({ input: 'assets/app.tsx' }, { spawn: gleam.spawn })
+  plugin.configResolved({ root: '/app' })
+  plugin.configureServer(devServer())
+  assert.equal(gleam.runs.length, 0)
+})

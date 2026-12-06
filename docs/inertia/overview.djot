@@ -522,6 +522,110 @@ the renderer. Pages then load the hashed files named in
 the build's manifest, and the manifest's hash becomes the asset version, so
 open tabs reload when you deploy new assets.
 
+## Typed props
+
+Props from `inertia.prop` and the rest take `Json`, and the frontend types
+them by hand. `howdy/inertia/typed` can do both from one declaration
+instead: describe a prop with a [schema](/docs/controllers/schemas), and the
+compiler checks what a controller sends while TypeScript types for the
+pages are written from the same declarations. Use it for some pages, all
+of them, or none; typed and untyped props mix on one page.
+
+Declare each page's props in a module the controllers share:
+
+```gleam
+// src/app/pages/users_show.gleam
+import howdy/inertia/typed
+import howdy/schema
+
+pub fn user() -> typed.Prop(User, typed.Sent) {
+  typed.prop("user", user.schema())
+}
+
+pub fn activity() -> typed.Prop(List(Event), typed.Later) {
+  typed.later("activity", schema.list(event.schema()))
+}
+
+pub fn page() -> typed.Page {
+  typed.page("Users/Show", [typed.declare(user()), typed.declare(activity())])
+}
+```
+
+and send them with the typed versions of the functions above. Modifiers
+such as `merge` take the prop's key as usual:
+
+```gleam
+typed.start(users_show.page())
+|> typed.set(users_show.user(), user)
+|> typed.defer(users_show.activity(), fn() { events.recent(db, user.id) })
+|> inertia.merge("activity")
+|> inertia.respond(ctx)
+```
+
+A `Sent` prop is on the page from the start, sent with `set`, `computed` or
+`always`. A `Later` prop comes after, sent with `defer`, `defer_in` or
+`optional`, so its TypeScript type is optional. The compiler keeps them
+apart: deferring a `Sent` prop is a type error, so the types never promise
+a prop the page does not have yet. A list prop for infinite scroll is
+declared with `typed.paginated`, typed as `{ data: T[] }`, and still needs
+`inertia.scroll`; a page that leaves it out is refused when it responds.
+
+`typed.share` shares a typed prop with every page.
+
+### Writing the types
+
+Write the TypeScript from a module of the app's own:
+
+```gleam
+// src/app/inertia_types.gleam
+import app/pages/users_show
+import howdy/inertia/typed
+
+pub fn main() {
+  typed.write(
+    "assets/types/inertia.d.ts",
+    shared: [typed.declare(auth.current_user())],
+    pages: [users_show.page()],
+  )
+}
+```
+
+```sh
+gleam run -m app/inertia_types             # write the file
+gleam run -m app/inertia_types -- --check  # fail if it is out of date, for CI
+```
+
+While `vite` runs, the Vite plugin can keep the file current: name the
+module as its `types` option, and it runs it when `vite` starts and after
+each change to a `.gleam` file under `src/`, showing compile errors in
+Vite's log.
+
+```js
+howdy({ input: 'assets/app.tsx', types: 'app/inertia_types' })
+```
+
+`gleam run -m howdy/inertia/init react --typed`, or `vue` or `svelte`,
+sets all of this up for a new app: a typed `Home` page, the pages and
+types modules, the first types file, the `types` option, and an
+`npm run typecheck` script with the checker for the framework, `tsc`,
+`vue-tsc` or `svelte-check`.
+
+The file has a `<Name>Props` type for each page, such as
+`UsersShowProps`, the named schemas they use, and `Pages` from each
+component to its props:
+
+```tsx
+import type { UsersShowProps } from '../types/inertia'
+
+export default function Show({ user, activity }: UsersShowProps) {
+  // user is User; activity is Event[] | undefined until it arrives
+}
+```
+
+It also fills in Inertia's `InertiaConfig`, so `usePage().props` knows the
+shared props, `usePage().flash` the `inertia.flash` messages and
+`form.errors` the error messages, in React, Vue and Svelte alike.
+
 ## Server-side rendering
 
 With server-side rendering the first visit arrives as finished HTML, so it

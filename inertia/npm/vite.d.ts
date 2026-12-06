@@ -13,6 +13,13 @@ export interface HowdyOptions {
   base?: string
   /** The dev server's port. 5173 by default. */
   port?: number
+  /**
+   * The Gleam module that writes the typed pages' TypeScript with
+   * `howdy/inertia/typed`, such as `app/inertia_types`. While `vite` runs,
+   * it is run at the start and whenever a `.gleam` file under `src/`
+   * changes.
+   */
+  types?: string
 }
 
 export default function howdy(options: HowdyOptions): Plugin

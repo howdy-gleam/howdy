@@ -4,6 +4,11 @@ A schema from `howdy/openapi/schema` describes a JSON value once. From that
 one description you get a decoder, an encoder, and the JSON Schema an
 OpenAPI document shows.
 
+Schemas are part of howdy itself, as `howdy/schema`, so apps and packages
+can use them without howdy_openapi. `howdy/openapi/schema` is the same
+module under the name it has always had here: a schema built with either
+works with both, and in endpoints.
+
 ## Objects
 
 Objects are built the way `gleam/dynamic/decode` decoders are, with one more

@@ -661,6 +661,10 @@ jobs:
           CHROMIUM: google-chrome
         run: |
           npm ci
+          # The typed pages' TypeScript is up to date with their
+          # declarations, and the React pages type-check against it.
+          gleam run -m howdy_inertia_example/inertia_types -- --check
+          npm run typecheck
           npm run build
           nohup npm run ssr > /tmp/inertia-ssr.log 2>&1 &
           nohup gleam run > /tmp/inertia.log 2>&1 &

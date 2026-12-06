@@ -10,7 +10,7 @@ import gleam/dynamic/decode
 import gleam/erlang/process
 import gleam/http/response.{type Response}
 import gleam/int
-import gleam/json.{type Json}
+import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/otp/actor
@@ -23,9 +23,11 @@ import howdy/flash
 import howdy/health
 import howdy/inertia
 import howdy/inertia/live
+import howdy/inertia/typed
 import howdy/query
 import howdy/static
 import howdy/validate
+import howdy_inertia_example/pages.{type Contact, Contact}
 
 pub fn main() {
   let store = start_store()
@@ -46,7 +48,7 @@ pub fn app(store: Store) -> howdy.App {
     inertia.new(inertia.React, entry: "assets/app.tsx")
     |> inertia.title("Howdy Inertia")
     |> inertia.flash(messages)
-    |> inertia.share(fn(_ctx) { [#("app", json.string("Howdy Inertia"))] })
+    |> typed.share(pages.app_name(), fn(_ctx) { "Howdy Inertia" })
     |> inertia.ssr
     |> inertia.error_page("Error")
 
@@ -203,21 +205,12 @@ fn set_status(ctx: Context, store: Store) -> Response(Content) {
 
 // -- Contacts ----------------------------------------------------------------
 
-type Contact {
-  Contact(name: String, email: String)
-}
-
 fn contacts(ctx: Context, store: Store) -> Response(Content) {
-  inertia.render(ctx, "Contacts/Index", [
-    #("contacts", json.array(call(store, AllContacts), contact_json)),
-  ])
-}
-
-fn contact_json(contact: Contact) -> Json {
-  json.object([
-    #("name", json.string(contact.name)),
-    #("email", json.string(contact.email)),
-  ])
+  // Typed: the compiler checks the contacts against pages.contacts, and the
+  // React page gets ContactsIndexProps from the same declaration.
+  typed.start(pages.contacts_index())
+  |> typed.set(pages.contacts(), call(store, AllContacts))
+  |> inertia.respond(ctx)
 }
 
 fn contact_decoder() -> decode.Decoder(Contact) {

@@ -482,6 +482,9 @@ type Prop {
     scroll: Option(Pagination),
     /// Fields that identify an item when merging, such as `id`.
     match_on: List(String),
+    /// Declared a page of results by `howdy/inertia/typed`, so it must
+    /// have `scroll`.
+    paginated: Bool,
   )
 }
 
@@ -492,7 +495,16 @@ type Once {
 }
 
 fn plain(key: String, value: fn() -> Json, load: Load, merge: Merge) -> Prop {
-  Prop(key:, value:, load:, merge:, once: NotOnce, scroll: None, match_on: [])
+  Prop(
+    key:,
+    value:,
+    load:,
+    merge:,
+    once: NotOnce,
+    scroll: None,
+    match_on: [],
+    paginated: False,
+  )
 }
 
 type Load {
@@ -854,6 +866,7 @@ pub fn head(page: Page, html: String) -> Page {
 /// the Inertia client after that.
 pub fn respond(page: Page, ctx: GuardedContext(guarded)) -> Response(Content) {
   let state = require_state("inertia.respond")
+  check_paginated(page)
   mark_page()
   // A prefetch is not a visit: it must leave the flash for the real one.
   case state.config.flash, is_prefetch(ctx.request) {
@@ -864,6 +877,30 @@ pub fn respond(page: Page, ctx: GuardedContext(guarded)) -> Response(Content) {
     }
     _, _ -> send(page, ctx, state, [], [])
   }
+}
+
+/// A prop `howdy/inertia/typed` declared a page of results is typed as
+/// `{data: items}` in the browser, which only `scroll` sends.
+fn check_paginated(page: Page) -> Nil {
+  case
+    list.find(page.props, fn(prop) { prop.paginated && prop.scroll == None })
+  {
+    Ok(prop) ->
+      panic as {
+        "howdy/inertia: "
+        <> prop.key
+        <> " is declared paginated, so add inertia.scroll(\""
+        <> prop.key
+        <> "\", ...) to the page"
+      }
+    Error(Nil) -> Nil
+  }
+}
+
+/// Mark a prop as declared a page of results, for `howdy/inertia/typed`.
+@internal
+pub fn declare_paginated(page: Page, key: String) -> Page {
+  modify(page, key, "paginated", fn(prop) { Prop(..prop, paginated: True) })
 }
 
 type Partial {

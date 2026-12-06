@@ -7,7 +7,7 @@ router.
 
 ```sh
 gleam add howdy_inertia@1
-gleam run -m howdy/inertia/init react     # or vue, or svelte
+gleam run -m howdy/inertia/init react     # or vue, or svelte; add --typed for typed props
 npm install
 ```
 
@@ -54,6 +54,10 @@ inertia.page("Dashboard")
 |> inertia.match_on("activity", "id")
 |> inertia.respond(ctx)
 ```
+
+`howdy/inertia/typed` declares props with `howdy/schema` schemas instead,
+when you want them: the compiler checks what a controller sends, and the
+pages get TypeScript types written from the same declarations.
 
 ## Forms
 

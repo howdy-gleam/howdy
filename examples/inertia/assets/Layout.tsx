@@ -1,11 +1,10 @@
 import { Link, usePage } from '@inertiajs/react'
 import type { ReactNode } from 'react'
 
-type Flash = { messages?: { level: string; text: string }[] }
-
 export default function Layout({ title, children }: { title: string; children: ReactNode }) {
-  const { app } = usePage<{ app: string }>().props
-  const flash = usePage().flash as Flash
+  // Shared props and flash data are typed by assets/types/inertia.d.ts.
+  const { props, flash } = usePage()
+  const { app } = props
   return (
     <>
       <nav>
