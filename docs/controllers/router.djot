@@ -205,6 +205,24 @@ A catch-all route matches before it: an app that mounts
 file server, whose own `404` is the controller's, and reaches `not_found` only
 with other methods.
 
+### The welcome page
+
+`howdy/welcome` has a welcome page for a new app, to serve while the app has
+nothing of its own at `/`. `welcome.handler` is an ordinary handler, so it
+goes in any route, in a guarded controller or not:
+
+```gleam
+import howdy/controller
+import howdy/welcome
+
+controller.new("")
+|> controller.get("/", welcome.handler)
+```
+
+`welcome.page()` gives the same page as a string, for answering some other
+way. It is one HTML document with its styles inline, and it loads nothing
+from the network.
+
 ### OPTIONS requests
 
 You do not need to declare `OPTIONS` routes. When an `OPTIONS` request
