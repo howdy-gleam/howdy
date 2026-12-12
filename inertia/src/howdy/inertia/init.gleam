@@ -22,6 +22,8 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import howdy/inertia.{type Framework, React, Svelte, Vue}
+import howdy/inertia/internal/cli
 import howdy/inertia/typed
 import howdy/schema
 import simplifile
@@ -40,7 +42,7 @@ pub fn main() -> Nil {
               io.println_error(
                 "--typed needs the app's gleam.toml, to name its modules: run init in the project",
               )
-              halt(1)
+              cli.halt(1)
             }
           }
         Error(Nil), _ -> usage()
@@ -53,7 +55,7 @@ fn usage() -> Nil {
   io.println_error(
     "Usage: gleam run -m howdy/inertia/init <react | vue | svelte> [--typed]",
   )
-  halt(1)
+  cli.halt(1)
 }
 
 /// The `name` in `gleam.toml`.
@@ -63,30 +65,13 @@ fn app_name() -> Result(String, Nil) {
   )
   string.split(text, "\n")
   |> list.find_map(fn(line) {
-    case string.trim(line) {
-      "name" <> rest ->
-        case string.trim(rest) {
-          "=" <> value ->
-            case string.trim(value) {
-              "\"" <> quoted ->
-                string.split_once(quoted, "\"")
-                |> result.map(fn(pair) { pair.0 })
-              _ -> Error(Nil)
-            }
-          _ -> Error(Nil)
-        }
-      _ -> Error(Nil)
+    use #(key, value) <- result.try(string.split_once(line, "="))
+    case string.trim(key), string.trim(value) {
+      "name", "\"" <> quoted ->
+        string.split_once(quoted, "\"") |> result.map(fn(pair) { pair.0 })
+      _, _ -> Error(Nil)
     }
   })
-}
-
-@external(erlang, "erlang", "halt")
-fn halt(status: Int) -> Nil
-
-type Framework {
-  React
-  Vue
-  Svelte
 }
 
 fn framework(name: String) -> Result(Framework, Nil) {
@@ -98,9 +83,79 @@ fn framework(name: String) -> Result(Framework, Nil) {
   }
 }
 
+type Spec {
+  Spec(
+    name: String,
+    entry: String,
+    page_ext: String,
+    inertia_package: String,
+    vite_import: String,
+    vite_plugin: String,
+    dependencies: List(#(String, String)),
+    checker: List(#(String, String)),
+    typecheck: String,
+  )
+}
+
+fn spec(framework: Framework) -> Spec {
+  case framework {
+    React ->
+      Spec(
+        name: "React",
+        entry: "assets/app.tsx",
+        page_ext: ".tsx",
+        inertia_package: "@inertiajs/react",
+        vite_import: "import react from '@vitejs/plugin-react'",
+        vite_plugin: "react()",
+        dependencies: [
+          #("@inertiajs/react", "^3.11.0"),
+          #("@vitejs/plugin-react", "^6.0.0"),
+          #("@types/react", "^19.2.0"),
+          #("@types/react-dom", "^19.2.0"),
+          #("react", "^19.2.0"),
+          #("react-dom", "^19.2.0"),
+        ],
+        checker: [#("typescript", "^5.9.3")],
+        typecheck: "tsc --noEmit",
+      )
+    Vue ->
+      Spec(
+        name: "Vue",
+        entry: "assets/app.ts",
+        page_ext: ".vue",
+        inertia_package: "@inertiajs/vue3",
+        vite_import: "import vue from '@vitejs/plugin-vue'",
+        vite_plugin: "vue()",
+        dependencies: [
+          #("@inertiajs/vue3", "^3.11.0"),
+          #("@vitejs/plugin-vue", "^6.0.0"),
+          #("vue", "^3.5.0"),
+        ],
+        checker: [#("typescript", "^5.9.3"), #("vue-tsc", "^3.4.0")],
+        typecheck: "vue-tsc --noEmit",
+      )
+    Svelte ->
+      Spec(
+        name: "Svelte",
+        entry: "assets/app.ts",
+        page_ext: ".svelte",
+        inertia_package: "@inertiajs/svelte",
+        vite_import: "import { svelte } from '@sveltejs/vite-plugin-svelte'",
+        vite_plugin: "svelte()",
+        dependencies: [
+          #("@inertiajs/svelte", "^3.11.0"),
+          #("@sveltejs/vite-plugin-svelte", "^7.0.0"),
+          #("svelte", "^5.46.4"),
+        ],
+        checker: [#("typescript", "^5.9.3"), #("svelte-check", "^4.7.9")],
+        typecheck: "svelte-check",
+      )
+  }
+}
+
 /// `app` is the app's name when the props are typed.
 fn init(framework: Framework, app: Option(String)) -> Nil {
-  let entry = entry(framework)
+  let info = spec(framework)
   let typed = option.is_some(app)
   let typed_files = case app {
     None -> []
@@ -111,32 +166,24 @@ fn init(framework: Framework, app: Option(String)) -> Nil {
     ]
   }
   [
-    #("package.json", package_json(framework, typed)),
-    #("vite.config.js", vite_config(framework, entry, app)),
+    #("package.json", package_json(info, typed)),
+    #("vite.config.js", vite_config(info, app)),
     #("tsconfig.json", tsconfig(framework)),
-    #(entry, entry_file(framework)),
-    #(home_path(framework), home(framework, typed)),
-    #(error_path(framework), error_page(framework)),
+    #(info.entry, entry_file(info)),
+    #("assets/Pages/Home" <> info.page_ext, home(framework, typed)),
+    #("assets/Pages/Error" <> info.page_ext, error_page(framework)),
     ..typed_files
   ]
   |> list.each(fn(file) { write_new(file.0, file.1) })
   ignore(["/node_modules/", "/priv/hot", "/priv/static/build/", "/priv/ssr/"])
-  io.println(next_steps(framework, entry, app))
+  io.println(next_steps(info, app))
 }
 
 fn write_new(path: String, content: String) -> Nil {
   case simplifile.is_file(path) {
     Ok(True) -> io.println("  exists   " <> path <> ", left as it is")
     _ -> {
-      let directory = case string.split(path, "/") |> list.reverse {
-        [_, ..parents] -> parents |> list.reverse |> string.join("/")
-        [] -> ""
-      }
-      let assert Ok(_) = case directory {
-        "" -> Ok(Nil)
-        directory -> simplifile.create_directory_all(directory)
-      }
-      let assert Ok(_) = simplifile.write(path, content)
+      cli.write_file(path, content)
       io.println("  created  " <> path)
     }
   }
@@ -168,65 +215,20 @@ fn ignore(lines: List(String)) -> Nil {
 
 // -- What it writes ----------------------------------------------------------
 
-fn entry(framework: Framework) -> String {
-  case framework {
-    React -> "assets/app.tsx"
-    Vue | Svelte -> "assets/app.ts"
-  }
-}
-
-fn home_path(framework: Framework) -> String {
-  case framework {
-    React -> "assets/Pages/Home.tsx"
-    Vue -> "assets/Pages/Home.vue"
-    Svelte -> "assets/Pages/Home.svelte"
-  }
-}
-
-fn package_json(framework: Framework, typed: Bool) -> String {
-  let dependencies = case framework {
-    React -> [
-      #("@inertiajs/react", "^3.11.0"),
-      #("@vitejs/plugin-react", "^6.0.0"),
-      #("@types/react", "^19.2.0"),
-      #("@types/react-dom", "^19.2.0"),
-      #("react", "^19.2.0"),
-      #("react-dom", "^19.2.0"),
-    ]
-    Vue -> [
-      #("@inertiajs/vue3", "^3.11.0"),
-      #("@vitejs/plugin-vue", "^6.0.0"),
-      #("vue", "^3.5.0"),
-    ]
-    Svelte -> [
-      #("@inertiajs/svelte", "^3.11.0"),
-      #("@sveltejs/vite-plugin-svelte", "^7.0.0"),
-      #("svelte", "^5.46.4"),
-    ]
-  }
-  // What checks the pages against the written types, for `--typed`.
-  let #(checker, typecheck) = case typed, framework {
-    False, _ -> #([], "")
-    True, React -> #([#("typescript", "^5.9.3")], "tsc --noEmit")
-    True, Vue -> #(
-      [#("typescript", "^5.9.3"), #("vue-tsc", "^3.4.0")],
-      "vue-tsc --noEmit",
+fn package_json(info: Spec, typed: Bool) -> String {
+  let #(checker, typecheck) = case typed {
+    False -> #([], "")
+    True -> #(
+      info.checker,
+      ",\n    \"typecheck\": \"" <> info.typecheck <> "\"",
     )
-    True, Svelte -> #(
-      [#("typescript", "^5.9.3"), #("svelte-check", "^4.7.9")],
-      "svelte-check",
-    )
-  }
-  let typecheck = case typecheck {
-    "" -> ""
-    command -> ",\n    \"typecheck\": \"" <> command <> "\""
   }
   let dependencies =
     [
       #("@howdy/inertia", "^1.0.0"),
       #("@inertiajs/vite", "^3.11.0"),
       #("vite", "^8.0.0"),
-      ..list.append(dependencies, checker)
+      ..list.append(info.dependencies, checker)
     ]
     |> list.sort(fn(a, b) { string.compare(a.0, b.0) })
     |> list.map(fn(pair) { "    \"" <> pair.0 <> "\": \"" <> pair.1 <> "\"" })
@@ -246,31 +248,19 @@ fn package_json(framework: Framework, typed: Bool) -> String {
 "
 }
 
-fn vite_config(
-  framework: Framework,
-  entry: String,
-  app: Option(String),
-) -> String {
+fn vite_config(info: Spec, app: Option(String)) -> String {
   // With typed props, vite rewrites the types as the declarations change.
   let types = case app {
     Some(app) -> ", types: '" <> app <> "/inertia_types'"
     None -> ""
   }
-  let #(import_line, plugin) = case framework {
-    React -> #("import react from '@vitejs/plugin-react'", "react()")
-    Vue -> #("import vue from '@vitejs/plugin-vue'", "vue()")
-    Svelte -> #(
-      "import { svelte } from '@sveltejs/vite-plugin-svelte'",
-      "svelte()",
-    )
-  }
   "import { defineConfig } from 'vite'
 import howdy from '@howdy/inertia/vite'
 import inertia from '@inertiajs/vite'
-" <> import_line <> "
+" <> info.vite_import <> "
 
 export default defineConfig({
-  plugins: [howdy({ input: '" <> entry <> "'" <> types <> " }), inertia({ ssr: '" <> entry <> "' }), " <> plugin <> "],
+  plugins: [howdy({ input: '" <> info.entry <> "'" <> types <> " }), inertia({ ssr: '" <> info.entry <> "' }), " <> info.vite_plugin <> "],
 })
 "
 }
@@ -295,13 +285,8 @@ fn tsconfig(framework: Framework) -> String {
 "
 }
 
-fn entry_file(framework: Framework) -> String {
-  let package = case framework {
-    React -> "@inertiajs/react"
-    Vue -> "@inertiajs/vue3"
-    Svelte -> "@inertiajs/svelte"
-  }
-  "import { createInertiaApp } from '" <> package <> "'
+fn entry_file(info: Spec) -> String {
+  "import { createInertiaApp } from '" <> info.inertia_package <> "'
 import { howdyLive } from '@howdy/inertia'
 
 // Pages are the components under ./Pages, by name: inertia.render(ctx,
@@ -314,49 +299,19 @@ createInertiaApp({ pages: './Pages', live: howdyLive() })
 /// The first page; with typed props, its props type comes from the written
 /// types.
 fn home(framework: Framework, typed: Bool) -> String {
-  let page = untyped_home(framework)
-  case typed, framework {
-    False, _ -> page
-    True, React ->
-      page
-      |> string.replace(
-        "import { useState } from 'react'\n",
-        "import { useState } from 'react'\nimport type { HomeProps } from '../types/inertia'\n",
-      )
-      |> string.replace(
-        "{ greeting }: { greeting: string }",
-        "{ greeting }: HomeProps",
-      )
-    True, Vue ->
-      page
-      |> string.replace(
-        "import { ref } from 'vue'\n",
-        "import { ref } from 'vue'\nimport type { HomeProps } from '../types/inertia'\n",
-      )
-      |> string.replace(
-        "defineProps<{ greeting: string }>()",
-        "defineProps<HomeProps>()",
-      )
-    True, Svelte ->
-      page
-      |> string.replace(
-        "<script lang=\"ts\">\n",
-        "<script lang=\"ts\">\n  import type { HomeProps } from '../types/inertia'\n\n",
-      )
-      |> string.replace(
-        "{ greeting }: { greeting: string }",
-        "{ greeting }: HomeProps",
-      )
+  let #(props, type_import, svelte_import) = case typed {
+    True -> #(
+      "HomeProps",
+      "import type { HomeProps } from '../types/inertia'\n",
+      "  import type { HomeProps } from '../types/inertia'\n\n",
+    )
+    False -> #("{ greeting: string }", "", "")
   }
-}
-
-fn untyped_home(framework: Framework) -> String {
   case framework {
-    React ->
-      "import { Head } from '@inertiajs/react'
+    React -> "import { Head } from '@inertiajs/react'
 import { useState } from 'react'
-
-export default function Home({ greeting }: { greeting: string }) {
+" <> type_import <> "
+export default function Home({ greeting }: " <> props <> ") {
   const [count, setCount] = useState(0)
   return (
     <>
@@ -367,12 +322,11 @@ export default function Home({ greeting }: { greeting: string }) {
   )
 }
 "
-    Vue ->
-      "<script setup lang=\"ts\">
+    Vue -> "<script setup lang=\"ts\">
 import { Head } from '@inertiajs/vue3'
 import { ref } from 'vue'
-
-defineProps<{ greeting: string }>()
+" <> type_import <> "
+defineProps<" <> props <> ">()
 const count = ref(0)
 </script>
 
@@ -382,9 +336,8 @@ const count = ref(0)
   <button @click=\"count++\">Clicked {{ count }} times</button>
 </template>
 "
-    Svelte ->
-      "<script lang=\"ts\">
-  let { greeting }: { greeting: string } = $props()
+    Svelte -> "<script lang=\"ts\">
+" <> svelte_import <> "  let { greeting }: " <> props <> " = $props()
   let count = $state(0)
 </script>
 
@@ -395,14 +348,6 @@ const count = ref(0)
 <h1>{greeting}</h1>
 <button onclick={() => count++}>Clicked {count} times</button>
 "
-  }
-}
-
-fn error_path(framework: Framework) -> String {
-  case framework {
-    React -> "assets/Pages/Error.tsx"
-    Vue -> "assets/Pages/Error.vue"
-    Svelte -> "assets/Pages/Error.svelte"
   }
 }
 
@@ -475,16 +420,11 @@ const title = computed(() => titles[props.status] ?? 'Something went wrong')
 
 // -- Typed props -------------------------------------------------------------
 
-/// The `Home` page's props, declared as `pages_module` declares them.
-fn home_page() -> typed.Page {
-  typed.page("Home", [
-    typed.declare(typed.prop("greeting", schema.string())),
-  ])
-}
-
 /// The first types file, as `inertia_types` will write it.
 fn home_types() -> String {
-  typed.typescript(shared: [], pages: [home_page()])
+  typed.typescript(shared: [], pages: [
+    typed.page("Home", [typed.declare(typed.prop("greeting", schema.string()))]),
+  ])
 }
 
 fn pages_module() -> String {
@@ -532,16 +472,7 @@ pub fn main() -> Nil {
 "
 }
 
-fn next_steps(
-  framework: Framework,
-  entry: String,
-  app: Option(String),
-) -> String {
-  let name = case framework {
-    React -> "React"
-    Vue -> "Vue"
-    Svelte -> "Svelte"
-  }
+fn next_steps(info: Spec, app: Option(String)) -> String {
   let #(imports, home_route) = case app {
     None -> #(
       "",
@@ -574,7 +505,7 @@ and serve the pages from the app:
   import howdy/static
 " <> imports <> "
   let pages =
-    inertia.new(inertia." <> name <> ", entry: \"" <> entry <> "\")
+    inertia.new(inertia." <> info.name <> ", entry: \"" <> info.entry <> "\")
     |> inertia.error_page(\"Error\")
 
   howdy.new()

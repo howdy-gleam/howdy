@@ -322,26 +322,28 @@ fn add_entry(
 
 // -- Pieces ------------------------------------------------------------------
 
+fn keyword(
+  keywords: List(#(String, Json)),
+  key: String,
+  decoder: decode.Decoder(a),
+) -> Result(a, Nil) {
+  list.key_find(keywords, key)
+  |> result.try(fn(value) {
+    json.parse(json.to_string(value), decoder) |> result.replace_error(Nil)
+  })
+}
+
 /// An enum's names, as TypeScript string literals.
 fn literals(keywords: List(#(String, Json))) -> List(String) {
-  case list.key_find(keywords, "enum") {
-    Ok(values) ->
-      json.parse(json.to_string(values), decode.list(decode.string))
-      |> result.unwrap([])
-      |> list.map(fn(name) { json.to_string(json.string(name)) })
-    Error(Nil) -> []
-  }
+  keyword(keywords, "enum", decode.list(decode.string))
+  |> result.unwrap([])
+  |> list.map(fn(name) { json.to_string(json.string(name)) })
 }
 
 /// A doc comment from `description` and `deprecated`, or nothing.
 fn doc(keywords: List(#(String, Json)), indent: Int) -> String {
   let description =
-    list.key_find(keywords, "description")
-    |> result.try(fn(value) {
-      json.parse(json.to_string(value), decode.string)
-      |> result.replace_error(Nil)
-    })
-    |> option.from_result
+    keyword(keywords, "description", decode.string) |> option.from_result
   let deprecated = list.key_find(keywords, "deprecated") |> result.is_ok
   let lines =
     list.flatten([
@@ -377,7 +379,7 @@ fn pad(indent: Int) -> String {
 
 /// A property name, quoted when it is not a plain identifier.
 fn property_name(key: String) -> String {
-  case is_identifier(key) {
+  case key != "" && identifier(key) == key {
     True -> key
     False -> json.to_string(json.string(key))
   }
@@ -401,15 +403,6 @@ fn identifier(name: String) -> String {
         True -> "_" <> name
         False -> name
       }
-  }
-}
-
-fn is_identifier(name: String) -> Bool {
-  case string.first(name) {
-    Error(Nil) -> False
-    Ok(first) ->
-      !string.contains("0123456789", first)
-      && list.all(string.to_graphemes(name), identifier_char)
   }
 }
 

@@ -220,7 +220,7 @@ pub fn attribute(text: String) -> String {
   |> string.replace(">", "&gt;")
 }
 
-fn trim_slash(url: String) -> String {
+pub fn trim_slash(url: String) -> String {
   case string.ends_with(url, "/") {
     True -> string.drop_end(url, 1)
     False -> url

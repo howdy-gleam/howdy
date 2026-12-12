@@ -79,7 +79,6 @@ pub type Root {
 /// How an app renders its pages. Build with `new`.
 pub opaque type Inertia {
   Inertia(
-    framework: Framework,
     vite: vite.Config,
     title: String,
     layout: fn(Root) -> String,
@@ -102,7 +101,6 @@ pub opaque type Inertia {
 /// `build` and `hot_file`.
 pub fn new(framework: Framework, entry entry: String) -> Inertia {
   Inertia(
-    framework:,
     vite: vite.Config(
       entry:,
       react: framework == React,
@@ -130,13 +128,13 @@ pub fn build(
   directory directory: String,
   at url: String,
 ) -> Inertia {
-  let url = case string.ends_with(url, "/") {
-    True -> string.drop_end(url, 1)
-    False -> url
-  }
   Inertia(
     ..config,
-    vite: vite.Config(..config.vite, build_directory: directory, build_url: url),
+    vite: vite.Config(
+      ..config.vite,
+      build_directory: directory,
+      build_url: vite.trim_slash(url),
+    ),
   )
 }
 
@@ -268,11 +266,7 @@ pub fn ssr(config: Inertia) -> Inertia {
 
 /// Render pages on the server, as `ssr` does, with the SSR server at `url`.
 pub fn ssr_url(config: Inertia, url: String) -> Inertia {
-  let url = case string.ends_with(url, "/") {
-    True -> string.drop_end(url, 1)
-    False -> url
-  }
-  Inertia(..config, ssr: Some(url))
+  Inertia(..config, ssr: Some(vite.trim_slash(url)))
 }
 
 /// A check for `howdy/health` that whatever renders pages on the server is
@@ -335,24 +329,24 @@ pub fn middleware(config: Inertia) -> Middleware {
     let req = ctx.request
     let inertia = is_inertia(req)
     let stale = case inertia && req.method == http.Get {
-      False -> Error(Nil)
       True -> {
         let version = current_version(config, vite.assets(config.vite))
-        let sent =
+        case
           request.get_header(req, "x-inertia-version") |> result.unwrap("")
-        case sent == version {
-          True -> Error(Nil)
-          False -> Ok(version)
+          == version
+        {
+          True -> None
+          False -> Some(version)
         }
       }
+      False -> None
     }
     let res = case stale {
-      Ok(version) ->
-        response.new(409)
-        |> response.set_body(content.Empty)
+      Some(version) ->
+        controller.status(ctx, 409)
         |> response.set_header("x-inertia-location", url_of(req))
         |> response.set_header("x-inertia-version", version)
-      Error(Nil) -> {
+      None -> {
         let share = fn() {
           list.flat_map(config.share, fn(props) { props(ctx) })
         }
@@ -384,17 +378,17 @@ pub fn middleware(config: Inertia) -> Middleware {
 }
 
 fn shows_error_page(req: Request(Body), status: Int) -> Bool {
-  let page_load = fn() {
-    { req.method == http.Get || req.method == http.Head }
-    && {
-      request.get_header(req, "accept")
+  list.contains([403, 404, 429, 500, 503], status)
+  && !precognitive(req)
+  && {
+    is_inertia(req)
+    || {
+      { req.method == http.Get || req.method == http.Head }
+      && request.get_header(req, "accept")
       |> result.map(string.contains(_, "text/html"))
       |> result.unwrap(False)
     }
   }
-  list.contains([403, 404, 429, 500, 503], status)
-  && !precognitive(req)
-  && { is_inertia(req) || page_load() }
 }
 
 /// The error page in place of `res`, with its status and `retry-after`.
@@ -406,7 +400,7 @@ fn error_response(
   let page =
     render(ctx, component, [#("status", json.int(res.status))])
     |> response.set_header("cache-control", "no-store")
-  let page = response.Response(..page, status: res.status)
+    |> controller.with_status(res.status)
   case response.get_header(res, "retry-after") {
     Ok(after) -> response.set_header(page, "retry-after", after)
     Error(Nil) -> page
@@ -431,9 +425,11 @@ fn adjust_redirect(req: Request(Body), res: Response(Content)) {
           |> response.set_header("x-inertia-redirect", location)
         False ->
           case res.status, req.method {
-            302, http.Put | 302, http.Patch | 302, http.Delete ->
-              response.Response(..res, status: 303)
-            302, http.Other("QUERY") -> response.Response(..res, status: 303)
+            302, http.Put
+            | 302, http.Patch
+            | 302, http.Delete
+            | 302, http.Other("QUERY")
+            -> controller.with_status(res, 303)
             _, _ -> res
           }
       }
@@ -566,11 +562,7 @@ pub fn page(component: String) -> Page {
 }
 
 fn add(page: Page, key: String, value: fn() -> Json, load: Load, merge: Merge) {
-  push(page, plain(key, value, load, merge))
-}
-
-fn push(page: Page, prop: Prop) -> Page {
-  Page(..page, props: [prop, ..page.props])
+  Page(..page, props: [plain(key, value, load, merge), ..page.props])
 }
 
 /// A prop. Adding a key twice keeps the last value.
@@ -1024,19 +1016,12 @@ fn send(
         keys("deepMergeProps", resolved.deep_merge),
         keys("matchPropsOn", resolved.match),
         keys("sharedProps", shared_keys),
-        case resolved.deferred {
-          [] -> []
-          groups -> [
-            #(
-              "deferredProps",
-              json.object(
-                list.map(groups, fn(group) {
-                  #(group.0, json.array(group.1, json.string))
-                }),
-              ),
-            ),
-          ]
-        },
+        object(
+          "deferredProps",
+          list.map(resolved.deferred, fn(group) {
+            #(group.0, json.array(group.1, json.string))
+          }),
+        ),
         object("onceProps", resolved.once),
         object("scrollProps", resolved.scroll),
         object("liveProps", live_props),
@@ -1154,10 +1139,10 @@ fn resolve(props: List(Prop), request: Asked) -> Resolved {
       }
       let acc = case prop.once, send || option.is_some(deferred) {
         Once(ttl), True if kept || send -> {
-          let expires = case ttl {
-            Some(seconds) -> json.int(request.now + seconds * 1000)
-            None -> json.null()
-          }
+          let expires =
+            json.nullable(ttl, fn(seconds) {
+              json.int(request.now + seconds * 1000)
+            })
           Resolved(..acc, once: [
             #(
               prop.key,
@@ -1210,21 +1195,16 @@ fn sent(acc: Resolved, prop: Prop, request: Asked) -> Resolved {
     Some(_) if request.prepend -> #(prop.key <> ".data", Prepend)
     Some(_) -> #(prop.key <> ".data", Append)
   }
+  let match =
+    list.fold(prop.match_on, acc.match, fn(match, field) {
+      [path <> "." <> field, ..match]
+    })
   let acc = case merge, resetting {
     _, True | Replace, _ -> acc
-    Append, False -> Resolved(..acc, merge: [path, ..acc.merge])
-    Prepend, False -> Resolved(..acc, prepend: [path, ..acc.prepend])
-    DeepMerge, False -> Resolved(..acc, deep_merge: [path, ..acc.deep_merge])
-  }
-  let acc = case merge, resetting {
-    _, True | Replace, _ -> acc
-    _, False ->
-      Resolved(
-        ..acc,
-        match: list.fold(prop.match_on, acc.match, fn(match, field) {
-          [path <> "." <> field, ..match]
-        }),
-      )
+    Append, False -> Resolved(..acc, merge: [path, ..acc.merge], match:)
+    Prepend, False -> Resolved(..acc, prepend: [path, ..acc.prepend], match:)
+    DeepMerge, False ->
+      Resolved(..acc, deep_merge: [path, ..acc.deep_merge], match:)
   }
   case prop.scroll {
     None -> acc
@@ -1275,12 +1255,9 @@ fn nested(key: String, value: Json, partial: Partial) -> Json {
 /// The paths in `paths` inside the prop `key`, split into segments:
 /// `auth.user.name` is `["user", "name"]` inside `auth`.
 fn below(key: String, paths: List(String)) -> List(List(String)) {
-  list.filter_map(paths, fn(path) {
-    case string.split(path, ".") {
-      [first, _, ..] as segments if first == key -> Ok(list.drop(segments, 1))
-      _ -> Error(Nil)
-    }
-  })
+  list.map(paths, string.split(_, "."))
+  |> inside(key, _)
+  |> list.filter(fn(path) { path != [] })
 }
 
 /// `value` with only the fields `only` leads to, all of them when it is
@@ -1365,19 +1342,10 @@ fn add_to_group(
 
 /// Each key once, at its first position, with its last value.
 fn last_wins(props: List(Prop)) -> List(Prop) {
-  let latest =
-    list.fold(props, dict.new(), fn(latest, prop) {
-      dict.insert(latest, prop.key, prop)
-    })
-  let #(_, ordered) =
-    list.fold(props, #(dict.new(), []), fn(acc, prop) {
-      let #(seen, ordered) = acc
-      case dict.has_key(seen, prop.key), dict.get(latest, prop.key) {
-        False, Ok(prop) -> #(dict.insert(seen, prop.key, Nil), [prop, ..ordered])
-        _, _ -> acc
-      }
-    })
-  list.reverse(ordered)
+  let latest = list.map(props, fn(prop) { #(prop.key, prop) }) |> dict.from_list
+  list.map(props, fn(prop) { prop.key })
+  |> list.unique
+  |> list.filter_map(dict.get(latest, _))
 }
 
 fn flag(name: String, value: Bool) -> List(#(String, Json)) {
@@ -1513,12 +1481,11 @@ fn script_safe(json: String) -> String {
 /// |> flash.put(app_flash, flash.Success, "User created")
 /// ```
 pub fn redirect(
-  _ctx: GuardedContext(guarded),
+  ctx: GuardedContext(guarded),
   to url: String,
 ) -> Response(Content) {
-  response.new(302)
+  controller.status(ctx, 302)
   |> response.set_header("location", url)
-  |> response.set_body(content.Empty)
 }
 
 /// Redirect to the page the request came from, as Laravel's `back()`, or
@@ -1530,11 +1497,8 @@ pub fn back(ctx: GuardedContext(guarded)) -> Response(Content) {
     |> result.try(uri.parse)
     |> result.map(fn(referer) {
       let path = case referer.path {
-        "/" <> rest ->
-          case string.starts_with(rest, "/") {
-            True -> "/"
-            False -> "/" <> rest
-          }
+        "//" <> _ -> "/"
+        "/" <> _ -> referer.path
         _ -> "/"
       }
       case referer.query {
@@ -1555,9 +1519,8 @@ pub fn location(
 ) -> Response(Content) {
   case is_inertia(ctx.request) {
     True ->
-      response.new(409)
+      controller.status(ctx, 409)
       |> response.set_header("x-inertia-location", url)
-      |> response.set_body(content.Empty)
     False -> redirect(ctx, to: url)
   }
 }
@@ -1645,36 +1608,27 @@ fn precognition(
     Ok(_) -> []
     Error(errors) -> errors
   }
-  let errors = case
-    request.get_header(ctx.request, "precognition-validate-only")
-  {
-    Ok(only) -> {
-      let only =
-        string.split(only, ",")
-        |> list.map(string.trim)
-        |> list.filter(fn(field) { field != "" })
+  let errors = case list_header(ctx.request, "precognition-validate-only") {
+    Ok(only) ->
       list.filter(errors, fn(error) {
         list.any(only, fn(pattern) { field_matches(pattern, error.field) })
       })
-    }
     Error(Nil) -> errors
   }
   let res = case errors {
     [] ->
-      response.new(204)
-      |> response.set_body(content.Empty)
+      controller.status(ctx, 204)
       |> response.set_header("precognition-success", "true")
     errors -> {
       let messages =
         require_state("inertia.validate").config.messages(ctx.request)
       let by_field =
         list.fold(errors, [], fn(fields, error) {
-          let message = problem.message(error.problem, messages)
-          case list.key_find(fields, error.field) {
-            Ok(previous) ->
-              list.key_set(fields, error.field, [message, ..previous])
-            Error(Nil) -> [#(error.field, [message]), ..fields]
-          }
+          add_to_group(
+            fields,
+            error.field,
+            problem.message(error.problem, messages),
+          )
         })
         |> list.reverse
         |> list.map(fn(field) { #(field.0, list.reverse(field.1)) })
@@ -1682,9 +1636,8 @@ fn precognition(
         [#(field, [first, ..]), ..] -> field <> " " <> first
         _ -> "The given data was invalid."
       }
-      response.new(422)
-      |> response.set_header("content-type", "application/json; charset=utf-8")
-      |> response.set_body(content.Text(
+      controller.json(
+        ctx,
         json.object([
           #("message", json.string(message)),
           #(
@@ -1695,9 +1648,9 @@ fn precognition(
               }),
             ),
           ),
-        ])
-        |> json.to_string,
-      ))
+        ]),
+      )
+      |> controller.with_status(422)
     }
   }
   res
@@ -1730,10 +1683,7 @@ fn put_errors(
   let bag = request.get_header(ctx.request, "x-inertia-error-bag")
   let stored =
     json.object([
-      #("bag", case bag {
-        Ok(bag) -> json.string(bag)
-        Error(Nil) -> json.null()
-      }),
+      #("bag", json.nullable(option.from_result(bag), json.string)),
       #(
         "errors",
         json.array(errors, fn(error) {

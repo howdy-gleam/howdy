@@ -122,8 +122,8 @@ fn describe(res: Response(Content), status: Int) -> String {
   }
   let target =
     header("location")
-    |> result.lazy_or(fn() { header("x-inertia-location") })
-    |> result.lazy_or(fn() { header("x-inertia-redirect") })
+    |> result.or(header("x-inertia-location"))
+    |> result.or(header("x-inertia-redirect"))
     |> result.unwrap("")
   case status, response.get_header(res, "x-inertia-version") {
     409, Ok(_) ->
@@ -321,13 +321,12 @@ fn partial(page: Page) -> Request(Body) {
 /// such as a session, are not carried over; add them with
 /// `testing.cookie`.
 pub fn follow(res: Response(Content)) -> Request(Body) {
-  let to = case response.get_header(res, "location") {
+  let to = case
+    response.get_header(res, "location")
+    |> result.or(response.get_header(res, "x-inertia-location"))
+  {
     Ok(to) -> to
-    Error(Nil) ->
-      case response.get_header(res, "x-inertia-location") {
-        Ok(to) -> to
-        Error(Nil) -> fail("got " <> describe(res, res.status))
-      }
+    Error(Nil) -> fail("got " <> describe(res, res.status))
   }
   testing.cookies(res)
   |> list.filter(fn(cookie) { cookie.1 != "" })

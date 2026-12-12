@@ -58,8 +58,8 @@ import gleam/list
 import gleam/result
 import gleam/string
 import howdy/controller.{type Context}
-import howdy/flash
 import howdy/inertia.{type Inertia}
+import howdy/inertia/internal/cli
 import howdy/schema.{type Schema}
 import howdy/schema/typescript
 import simplifile
@@ -119,8 +119,7 @@ pub fn computed(
   prop: Prop(a, Sent),
   value: fn() -> a,
 ) -> inertia.Page {
-  inertia.computed(page, prop.key, fn() { schema.to_json(value(), prop.schema) })
-  |> mark(prop)
+  lazy(page, prop, value, inertia.computed)
 }
 
 /// `inertia.always`, with a value of the prop's type.
@@ -139,8 +138,7 @@ pub fn defer(
   prop: Prop(a, Later),
   value: fn() -> a,
 ) -> inertia.Page {
-  inertia.defer(page, prop.key, fn() { schema.to_json(value(), prop.schema) })
-  |> mark(prop)
+  lazy(page, prop, value, inertia.defer)
 }
 
 /// `inertia.defer_in`, with a value of the prop's type.
@@ -150,10 +148,9 @@ pub fn defer_in(
   group group: String,
   value value: fn() -> a,
 ) -> inertia.Page {
-  inertia.defer_in(page, prop.key, group:, value: fn() {
-    schema.to_json(value(), prop.schema)
+  lazy(page, prop, value, fn(page, key, value) {
+    inertia.defer_in(page, key, group:, value:)
   })
-  |> mark(prop)
 }
 
 /// `inertia.optional`, with a value of the prop's type.
@@ -162,7 +159,16 @@ pub fn optional(
   prop: Prop(a, Later),
   value: fn() -> a,
 ) -> inertia.Page {
-  inertia.optional(page, prop.key, fn() { schema.to_json(value(), prop.schema) })
+  lazy(page, prop, value, inertia.optional)
+}
+
+fn lazy(
+  page: inertia.Page,
+  prop: Prop(a, when),
+  value: fn() -> a,
+  add: fn(inertia.Page, String, fn() -> json.Json) -> inertia.Page,
+) -> inertia.Page {
+  add(page, prop.key, fn() { schema.to_json(value(), prop.schema) })
   |> mark(prop)
 }
 
@@ -249,7 +255,13 @@ pub fn typescript(
   let declared = {
     use declarations <- result.try(
       typescript.new()
-      |> typescript.declare("FlashMessage", schema.node(flash_message())),
+      |> typescript.declare_object("FlashMessage", [
+        typescript.field(
+          "level",
+          schema.node(schema.enum(["info", "success", "danger"], fn(l) { l })),
+        ),
+        typescript.field("text", schema.node(schema.string())),
+      ]),
     )
     use declarations <- result.try(
       list.try_fold(pages, declarations, fn(declarations, page) {
@@ -328,26 +340,15 @@ pub fn write(
       io.println_error(
         path <> " is out of date: run this module again without --check",
       )
-      halt(1)
+      cli.halt(1)
     }
     _, True -> io.println("  unchanged  " <> path)
     _, False -> {
-      let directory = case string.split(path, "/") |> list.reverse {
-        [_, ..parents] -> list.reverse(parents) |> string.join("/")
-        [] -> ""
-      }
-      let assert Ok(_) = case directory {
-        "" -> Ok(Nil)
-        directory -> simplifile.create_directory_all(directory)
-      }
-      let assert Ok(_) = simplifile.write(path, text)
+      cli.write_file(path, text)
       io.println("  wrote  " <> path)
     }
   }
 }
-
-@external(erlang, "erlang", "halt")
-fn halt(status: Int) -> Nil
 
 /// `"Users/Show"` is `UsersShowProps`.
 fn props_name(component: String) -> String {
@@ -376,23 +377,4 @@ fn is_alphanumeric(char: String) -> Bool {
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
     char,
   )
-}
-
-/// A flash message as `inertia.flash` sends it.
-fn flash_message() -> Schema(flash.Message) {
-  let level =
-    schema.enum([flash.Info, flash.Success, flash.Danger], fn(level) {
-      case level {
-        flash.Info -> "info"
-        flash.Success -> "success"
-        flash.Danger -> "danger"
-      }
-    })
-  use level <- schema.field("level", level, fn(message: flash.Message) {
-    message.level
-  })
-  use text <- schema.field("text", schema.string(), fn(message: flash.Message) {
-    message.text
-  })
-  schema.success(flash.Message(level:, text:))
 }

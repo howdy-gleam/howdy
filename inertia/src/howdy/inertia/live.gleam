@@ -197,12 +197,16 @@ fn send(
     )
   topics.broadcast_json(
     topic(channel),
-    json.object([
-      #("type", json.string("event")),
-      #("channel", json.string(key(channel))),
-      #("payload", json.object([#("__inertia", envelope)])),
-    ]),
+    event_frame(channel, json.object([#("__inertia", envelope)])),
   )
+}
+
+fn event_frame(channel: Channel, payload: Json) -> Json {
+  json.object([
+    #("type", json.string("event")),
+    #("channel", json.string(key(channel))),
+    #("payload", payload),
+  ])
 }
 
 // -- Presence ----------------------------------------------------------------
@@ -259,13 +263,9 @@ type Command {
 }
 
 fn command_decoder() -> decode.Decoder(Command) {
-  let channel = {
-    use name <- decode.field("name", decode.string)
-    use kind <- decode.field("type", decode.string)
-    decode.success(#(name, kind))
-  }
   use action <- decode.field("type", decode.string)
-  use #(name, kind) <- decode.field("channel", channel)
+  use name <- decode.subfield(["channel", "name"], decode.string)
+  use kind <- decode.subfield(["channel", "type"], decode.string)
   let channel = case kind {
     "public" -> Ok(Channel(name:, kind: Public))
     "private" -> Ok(Channel(name:, kind: Private))
@@ -328,9 +328,8 @@ pub fn socket_as(
   serve(ctx, Some(member), authorize)
 }
 
-type State {
-  State(id: String, watchers: Dict(String, Pid))
-}
+type Watchers =
+  Dict(String, Pid)
 
 /// What a presence channel's watcher tells the socket.
 type Changed {
@@ -343,31 +342,31 @@ fn serve(
   authorize: fn(Channel) -> Bool,
 ) -> Response(Content) {
   websocket.new(fn(socket) {
-    let id = random_id()
     let _ =
       websocket.send_json(
         socket,
         json.object([
           #("type", json.string("connected")),
-          #("socketId", json.string(id)),
+          #("socketId", json.string(random_id())),
         ]),
       )
-    State(id:, watchers: dict.new())
+    dict.new()
   })
-  |> websocket.on_json(command_decoder(), fn(socket, state, command) {
+  |> websocket.on_json(command_decoder(), fn(socket, watchers, command) {
     websocket.continue(case command {
-      Subscribe(channel) -> subscribe(socket, state, channel, member, authorize)
-      Unsubscribe(channel) -> unsubscribe(socket, state, channel, member)
+      Subscribe(channel) ->
+        subscribe(socket, watchers, channel, member, authorize)
+      Unsubscribe(channel) -> unsubscribe(socket, watchers, channel, member)
       Unsupported(key) -> {
         reject(socket, key)
-        state
+        watchers
       }
-      Unknown -> state
+      Unknown -> watchers
     })
   })
-  |> websocket.on_message(fn(socket, state, changed: Changed) {
+  |> websocket.on_message(fn(socket, watchers, changed: Changed) {
     // A watcher's last words can arrive after the channel was left.
-    case dict.has_key(state.watchers, changed.channel.name) {
+    case dict.has_key(watchers, changed.channel.name) {
       True -> {
         let payload =
           json.object([
@@ -378,44 +377,36 @@ fn serve(
             #("members", json.preprocessed_array(changed.members)),
           ])
         let _ =
-          websocket.send_json(
-            socket,
-            json.object([
-              #("type", json.string("event")),
-              #("channel", json.string(key(changed.channel))),
-              #("payload", payload),
-            ]),
-          )
+          websocket.send_json(socket, event_frame(changed.channel, payload))
         Nil
       }
       False -> Nil
     }
-    websocket.continue(state)
+    websocket.continue(watchers)
   })
   |> websocket.upgrade(ctx)
 }
 
 fn subscribe(
   socket: Socket(Changed),
-  state: State,
+  watchers: Watchers,
   channel: Channel,
   member: Option(Member),
   authorize: fn(Channel) -> Bool,
-) -> State {
+) -> Watchers {
   let allowed = case channel.kind, member {
     Public, _ -> True
-    Private, _ -> authorize(channel)
-    PresenceChannel, Some(_) -> authorize(channel)
     PresenceChannel, None -> False
+    _, _ -> authorize(channel)
   }
   case allowed, channel.kind, member {
     False, _, _ -> {
       reject(socket, key(channel))
-      state
+      watchers
     }
     True, PresenceChannel, Some(member) ->
-      case dict.has_key(state.watchers, channel.name) {
-        True -> state
+      case dict.has_key(watchers, channel.name) {
+        True -> watchers
         False -> {
           topics.join(socket, topic(channel))
           // Watch before joining, so this page hears of itself and
@@ -428,15 +419,12 @@ fn subscribe(
             key: member.id,
             meta: member.info,
           )
-          State(
-            ..state,
-            watchers: dict.insert(state.watchers, channel.name, watcher),
-          )
+          dict.insert(watchers, channel.name, watcher)
         }
       }
     True, _, _ -> {
       topics.join(socket, topic(channel))
-      state
+      watchers
     }
   }
 }
@@ -457,12 +445,12 @@ fn reject(socket: Socket(Changed), key: String) -> Nil {
 
 fn unsubscribe(
   socket: Socket(Changed),
-  state: State,
+  watchers: Watchers,
   channel: Channel,
   member: Option(Member),
-) -> State {
+) -> Watchers {
   topics.leave(socket, topic(channel))
-  case channel.kind, member, dict.get(state.watchers, channel.name) {
+  case channel.kind, member, dict.get(watchers, channel.name) {
     PresenceChannel, Some(member), Ok(watcher) -> {
       process.kill(watcher)
       presence.untrack(
@@ -471,9 +459,9 @@ fn unsubscribe(
         channel.name,
         key: member.id,
       )
-      State(..state, watchers: dict.delete(state.watchers, channel.name))
+      dict.delete(watchers, channel.name)
     }
-    _, _, _ -> state
+    _, _, _ -> watchers
   }
 }
 
@@ -541,17 +529,14 @@ fn watch_loop(
         list.filter(diff.leaves, fn(entry) {
           dict.has_key(before, entry.key) && !dict.has_key(present, entry.key)
         })
-      let infos = fn(entries: List(presence.Entry(Json))) {
-        list.filter_map(entries, fn(entry) { list.first(entry.metas) })
+      let notify = fn(entries: List(presence.Entry(Json)), event) {
+        case list.filter_map(entries, fn(entry) { list.first(entry.metas) }) {
+          [] -> Nil
+          infos -> process.send(subject, Changed(channel, event, infos))
+        }
       }
-      case arrived {
-        [] -> Nil
-        _ -> process.send(subject, Changed(channel, joined, infos(arrived)))
-      }
-      case gone {
-        [] -> Nil
-        _ -> process.send(subject, Changed(channel, left, infos(gone)))
-      }
+      notify(arrived, joined)
+      notify(gone, left)
       watch_loop(selector, subject, channel, present)
     }
     Error(_) -> Nil
