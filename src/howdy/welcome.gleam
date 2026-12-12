@@ -26,8 +26,7 @@ pub fn page() -> String {
 
 const docs = "https://tryhowdy.dev/docs"
 
-const head =
-  "<!doctype html>
+const head = "<!doctype html>
 <html lang='en'>
 <head>
 <meta charset='utf-8'>
