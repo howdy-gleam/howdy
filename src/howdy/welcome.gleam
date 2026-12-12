@@ -394,7 +394,9 @@ const body = "<body>
   <div class='shell'>
     <a class='brand' href='https://tryhowdy.dev' aria-label='Howdy'><span class='logo'></span></a>
     <nav class='nav' aria-label='Howdy'>
-      <a href='" <> docs <> "'>Docs</a>
+      <a href='"
+  <> docs
+  <> "'>Docs</a>
       <a href='https://hexdocs.pm/howdy'>API</a>
       <a href='https://github.com/howdy-gleam/howdy'>GitHub</a>
     </nav>
@@ -407,37 +409,53 @@ const body = "<body>
       <h1 class='section-title' id='features-title'>Everything you need to ship</h1>
       <p class='section-lede'>Batteries included, on the rock-solid Erlang VM.</p>
       <div class='actions'>
-        <a class='button primary' href='" <> docs <> "/guides/getting-started'>Get started <span class='arrow' aria-hidden='true'>→</span></a>
-        <a class='button ghost' href='" <> docs <> "/controllers/router'>Add your first route</a>
+        <a class='button primary' href='"
+  <> docs
+  <> "/guides/getting-started'>Get started <span class='arrow' aria-hidden='true'>→</span></a>
+        <a class='button ghost' href='"
+  <> docs
+  <> "/controllers/router'>Add your first route</a>
       </div>
     </header>
     <ul class='grid'>
-      <li class='card'><a href='" <> docs <> "/controllers/router'>
+      <li class='card'><a href='"
+  <> docs
+  <> "/controllers/router'>
         <span class='icon' aria-hidden='true'><svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='6' cy='19' r='3'/><path d='M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15'/><circle cx='18' cy='5' r='3'/></svg></span>
         <div class='text'><h3>Controllers &amp; routing <span aria-hidden='true'>→</span></h3>
         <p>Group routes under a prefix, guard them, and read typed path parameters.</p></div>
       </a></li>
-      <li class='card'><a href='" <> docs <> "/middleware/overview'>
+      <li class='card'><a href='"
+  <> docs
+  <> "/middleware/overview'>
         <span class='icon' aria-hidden='true'><svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='m12 2 9 5-9 5-9-5 9-5Z'/><path d='m3 12 9 5 9-5'/><path d='m3 17 9 5 9-5'/></svg></span>
         <div class='text'><h3>Middleware <span aria-hidden='true'>→</span></h3>
         <p>CORS, CSRF, rate limits and logging, layered in the order you add them.</p></div>
       </a></li>
-      <li class='card'><a href='" <> docs <> "/controllers/websockets'>
+      <li class='card'><a href='"
+  <> docs
+  <> "/controllers/websockets'>
         <span class='icon' aria-hidden='true'><svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M13 2 3 14h9l-1 8 10-12h-9l1-8Z'/></svg></span>
         <div class='text'><h3>Real time <span aria-hidden='true'>→</span></h3>
         <p>WebSockets, server-sent events and presence, built on lightweight processes.</p></div>
       </a></li>
-      <li class='card'><a href='" <> docs <> "/guides/health-checks'>
+      <li class='card'><a href='"
+  <> docs
+  <> "/guides/health-checks'>
         <span class='icon' aria-hidden='true'><svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M22 12h-4l-3 9L9 3l-3 9H2'/></svg></span>
         <div class='text'><h3>Health checks <span aria-hidden='true'>→</span></h3>
         <p>Answer load balancers at <code>/up</code>, with checks for your database.</p></div>
       </a></li>
-      <li class='card'><a href='" <> docs <> "/guides/testing'>
+      <li class='card'><a href='"
+  <> docs
+  <> "/guides/testing'>
         <span class='icon' aria-hidden='true'><svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M9 11l3 3L22 4'/><path d='M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11'/></svg></span>
         <div class='text'><h3>Testing <span aria-hidden='true'>→</span></h3>
         <p>Send requests straight to your app from your tests, no server needed.</p></div>
       </a></li>
-      <li class='card'><a href='" <> docs <> "/guides/deployment'>
+      <li class='card'><a href='"
+  <> docs
+  <> "/guides/deployment'>
         <span class='icon' aria-hidden='true'><svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09Z'/><path d='m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2Z'/><path d='M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0'/><path d='M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5'/></svg></span>
         <div class='text'><h3>Deployment <span aria-hidden='true'>→</span></h3>
         <p>Supervision trees and graceful shutdown, ready for production.</p></div>
