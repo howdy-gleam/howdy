@@ -524,6 +524,41 @@ jobs:
           HOWDY_CACHE_TEST_POSTGRES_URL: postgres://howdy_cache_test@localhost/postgres
       - run: gleam format --check src test
 
+  inertia:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: inertia
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/gleam
+            inertia/build/packages
+          key: gleam-inertia-${{ hashFiles('**/gleam.toml', '**/manifest.toml') }}
+          restore-keys: gleam-inertia-
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29"
+          gleam-version: "1.18.1"
+          rebar3-version: "3"
+      - run: $GITHUB_WORKSPACE/scripts/ci-deps.sh
+      - run: gleam test
+      - run: gleam format --check src test
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      # The npm package: the Vite plugin and the live props transport.
+      - run: npm test
+        working-directory: inertia/npm
+      # `init` for React, Vue and Svelte: what it writes builds, renders on
+      # the server and hydrates in headless Chrome.
+      - name: init smoke test
+        env:
+          CHROMIUM: google-chrome
+        run: init_test/smoke.sh
+
   admin:
     runs-on: ubuntu-latest
     services:
@@ -569,7 +604,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        example: [simple, guards, chat, live, remote, admin, openapi, gallery, notifications, i18n]
+        example: [simple, guards, chat, live, remote, admin, openapi, gallery, notifications, i18n, inertia]
     defaults:
       run:
         working-directory: examples/${{ matrix.example }}
@@ -611,6 +646,33 @@ jobs:
             sleep 1
           done
           node browser_test/run.mjs || { cat /tmp/notifications.log; exit 1; }
+      # React pages in headless Chrome against a production build with the
+      # server renderer: hydration, forms, infinite scroll, live props and
+      # the reload after a deploy.
+      - if: matrix.example == 'inertia'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: examples/inertia/package-lock.json
+      - if: matrix.example == 'inertia'
+        name: Browser test (CDP)
+        env:
+          CHROMIUM: google-chrome
+        run: |
+          npm ci
+          # The typed pages' TypeScript is up to date with their
+          # declarations, and the React pages type-check against it.
+          gleam run -m howdy_inertia_example/inertia_types -- --check
+          npm run typecheck
+          npm run build
+          nohup npm run ssr > /tmp/inertia-ssr.log 2>&1 &
+          nohup gleam run > /tmp/inertia.log 2>&1 &
+          for i in $(seq 1 60); do
+            curl -sf -o /dev/null http://127.0.0.1:8794/up/ssr && break
+            sleep 1
+          done
+          node browser_test/run.mjs || { cat /tmp/inertia.log /tmp/inertia-ssr.log; exit 1; }
 
   auth:
     runs-on: ubuntu-latest

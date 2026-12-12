@@ -1,0 +1,797 @@
+# Inertia
+
+`howdy_inertia` lets you build the frontend in React, Vue or Svelte while
+routing, controllers, validation and sessions stay in Gleam. It is the
+server side of [Inertia.js](https://inertiajs.com), the same thing
+Laravel's `inertia-laravel` does. A handler renders a page component with
+props, the way it would render a template:
+
+```gleam
+controller.get("/users/:id", fn(ctx) {
+  inertia.render(ctx, "Users/Show", [#("user", user_json(user))])
+})
+```
+
+You don't build an API or a client-side router. The first visit gets a
+full HTML page, and the Inertia client turns every later link and form into
+a JSON request that the same handler answers. `examples/inertia` is a
+working React app with server rendering, a form, infinite scroll and a live
+prop.
+
+Add it to your project:
+
+```sh
+gleam add howdy_inertia@1
+```
+
+## Set it up
+
+Make the configuration once in `main` and add the middleware:
+
+```gleam
+import howdy
+import howdy/flash
+import howdy/inertia
+import howdy/static
+
+pub fn main() {
+  let assert Ok(secret) = env.get("SECRET_KEY_BASE")
+  let app_flash = flash.new(secret:)
+
+  let pages =
+    inertia.new(inertia.React, entry: "assets/app.tsx")
+    |> inertia.title("Acme")
+    |> inertia.flash(app_flash)
+
+  howdy.new()
+  |> howdy.middleware(inertia.middleware(pages))
+  |> howdy.controller(static.serve(at: "/build", from: "priv/static/build"))
+  |> howdy.controller(users())
+  |> howdy.start
+}
+```
+
+The middleware is the counterpart of Laravel's `HandleInertiaRequests`.
+`inertia.render` reads its configuration from it, and it also handles the
+parts of the protocol that aren't a page:
+
+- an Inertia visit from a tab running old assets gets a `409`, so the
+  client reloads the page in full;
+- a `302` after a `PUT`, `PATCH` or `DELETE` becomes a `303`;
+- a redirect to a `#fragment` keeps the fragment;
+- every response varies on `X-Inertia`.
+
+Pass `inertia.Vue` or `inertia.Svelte` for those frameworks. The protocol
+is the same for all three; React only adds the refresh preamble its dev
+server needs.
+
+## Pages
+
+`render` takes the component's path under the client's `Pages` directory
+and its props:
+
+```gleam
+inertia.render(ctx, "Users/Index", [
+  #("users", json.array(users, user_json)),
+  #("filter", json.string(filter)),
+])
+```
+
+Props are `Json`. Write encoders for your types the way you would for a JSON
+API. The language server's "Generate to-JSON function" code action writes
+them for you. Choose deliberately what goes in: every prop ends up in the
+page source, so a `password_hash` on a record shouldn't.
+
+For more than plain props, build the page and `respond`:
+
+```gleam
+inertia.page("Dashboard")
+|> inertia.prop("projects", projects_json)
+|> inertia.defer("stats", fn() { stats_json(load_stats(db)) })
+|> inertia.respond(ctx)
+```
+
+How a prop is added says when it is sent:
+
+| Function | Laravel | Sent |
+| --- | --- | --- |
+| `prop` | a value | always on a full visit; on partial reloads when asked for |
+| `computed` | a closure | like `prop`, but only worked out when sent |
+| `optional` | `Inertia::optional` | only when a partial reload asks for it |
+| `defer`, `defer_in` | `Inertia::defer` | straight after the page loads, in a request of its own |
+| `always` | `Inertia::always` | with every response, whatever was asked for |
+
+Then a modifier, naming the prop by its key, can say how the browser
+combines it with what it has, Laravel's `->merge()` and friends:
+
+| Modifier | Laravel | The browser |
+| --- | --- | --- |
+| `merge`, `prepend` | `->merge()`, `->prepend()` | adds a partial reload's items after, or before, the list it has |
+| `deep_merge` | `->deepMerge()` | merges a partial reload's object into the one it has |
+| `match_on` | `->matchOn()` | replaces a merged item with the same id instead of adding it again |
+| `once`, `once_for` | `Inertia::once` | keeps the prop; later visits leave it out |
+| `scroll` | `Inertia::scroll` | shows it as a page of results for `InfiniteScroll`; see below |
+| `live` | live props | reloads it when the server says it changed; see below |
+
+Modifiers work with any of the functions above, so a deferred prop can
+merge by id:
+
+```gleam
+inertia.page("Users/Index")
+|> inertia.defer("users", fn() { users_json(load_users(db)) })
+|> inertia.merge("users")
+|> inertia.match_on("users", "id")
+|> inertia.respond(ctx)
+```
+
+A modifier comes after the prop it names, and panics, naming the key,
+when the page has no such prop.
+
+Partial reloads, such as `router.reload({ only: ["users"] })`, only run the
+`computed`, `optional` and deferred functions for the props they ask for.
+
+A partial reload can name part of a prop, as in
+`router.reload({ only: ["auth.user"] })` or
+`router.reload({ except: ["auth.user.permissions"] })`. The response then
+carries just that part, and the browser merges it into the prop it has,
+keeping the rest. The prop is still worked out whole to get there, so
+split a prop whose parts are slow to load into props of their own. A path
+into a list, such as `users.0.name`, gets the whole list.
+
+`inertia.encrypt` and `inertia.clear_history` set the history flags for one
+page, and `inertia.encrypt_history` sets them for every page.
+
+## Shared props
+
+Props every page gets, such as the signed-in user, come from `share`:
+
+```gleam
+inertia.new(inertia.React, entry: "assets/app.tsx")
+|> inertia.share(fn(ctx) {
+  [#("auth", json.object([#("user", current_user_json(ctx))]))]
+})
+```
+
+The function runs for each page rendered. A page's own prop with the same
+key wins.
+
+## Once props
+
+Some props rarely change but are large or slow to work out, such as the
+plans on a pricing page or the countries every address form lists. Make
+them once props, and the browser keeps them: later visits to pages with
+the same prop neither work them out nor send them again.
+
+```gleam
+inertia.page("Billing")
+|> inertia.computed("plans", fn() { plans_json(load_plans(db)) })
+|> inertia.once("plans")
+|> inertia.respond(ctx)
+```
+
+`once_for(page, "rates", seconds: 3600)` makes the browser ask again after
+an hour. A deferred once prop loads after the first page that has it, and
+is neither sent nor deferred on later visits. For a prop every page shares, use `share_once` in the
+configuration:
+
+```gleam
+|> inertia.share_once("countries", fn(_ctx) { countries_json() })
+```
+
+A full page load always sends them, and so does a reload that names them,
+`router.reload({ only: ["plans"] })`.
+
+## Infinite scroll
+
+`scroll` gives Inertia's `InfiniteScroll` component a page of results. The
+component asks for the next page as the visitor scrolls, and adds it to
+what the page shows. Read the page number from the query, load that page,
+and say where it sits:
+
+```gleam
+controller.get("/users", fn(ctx) {
+  use page <- query.int_or(ctx, "page", default: 1)
+  let #(users, last_page) = users.page(db, page, per_page: 20)
+  inertia.page("Users/Index")
+  |> inertia.prop("users", json.array(users, user_json))
+  |> inertia.scroll("users", inertia.page_numbers(current: page, last: last_page))
+  |> inertia.match_on("users", "id")
+  |> inertia.respond(ctx)
+})
+```
+
+```tsx
+// assets/Pages/Users/Index.tsx
+import { InfiniteScroll } from '@inertiajs/react'
+
+export default function Index({ users }) {
+  return (
+    <InfiniteScroll data="users">
+      {users.data.map((user) => <div key={user.id}>{user.name}</div>)}
+    </InfiniteScroll>
+  )
+}
+```
+
+The prop arrives as `{ data: [...] }`. Pages loaded while scrolling up go
+before the others, and pages loaded while scrolling down go after them.
+`match_on` replaces a row that comes again, because rows moved between
+pages, instead of showing it twice. Add the prop with `defer` to load the
+first page after the page itself.
+For keyset pagination use `inertia.cursors(current:, previous:, next:)`
+with the cursors as strings. Give each scroll prop on a page its own query
+parameter with `inertia.page_name`, as in
+`inertia.page_numbers(current: page, last:) |> inertia.page_name("users")`.
+
+## Live props
+
+A live prop updates itself when something changes on the server. A page
+showing an order can reload the `order` prop the moment someone else ships
+it, with no polling. Say which channel and events the prop listens to:
+
+```gleam
+import howdy/inertia/live
+
+inertia.page("Orders/Show")
+|> inertia.prop("order", order_json(order))
+|> inertia.live("order", on: [
+  live.on(live.private("orders." <> id), ["OrderUpdated"]),
+])
+|> inertia.respond(ctx)
+```
+
+Then broadcast when the order changes, from a handler, a job or anywhere
+else in the app:
+
+```gleam
+live.broadcast(live.private("orders." <> id), "OrderUpdated", [])
+```
+
+Every page listening reloads its `order` prop, once a second at most
+(change that with `inertia.live_throttle`). To spare the reload, send the
+new value with the event as
+`[#("order", order_json(order))]`. Only send values every listener on the
+channel may see. When the change comes from a request a page made, use
+`live.broadcast_to_others(ctx, ...)`: that page already has the change, so
+it ignores the event.
+
+### The socket
+
+Pages listen over a WebSocket the app serves. Mount it behind the guard
+that signs people in, and decide who may listen on each private channel:
+
+```gleam
+controller.get("/inertia/live", fn(ctx) {
+  live.socket(ctx, authorize: fn(channel) {
+    case live.name(channel) {
+      "orders." <> id -> can_see_order(ctx, id)
+      _ -> False
+    }
+  })
+})
+```
+
+Anyone may listen on a `live.public` channel. A `live.private` channel
+needs `authorize` to agree. It runs with the request that opened the
+socket, so it sees that request's cookies and guard. Broadcasts reach
+sockets on every connected node.
+
+There are no encrypted channels, Laravel's `encrypted-private`. They hide
+events from a broadcaster such as Pusher that relays them between the app
+and the browser. Here the app serves the socket itself, so there is no
+relay to hide them from, and TLS protects them on the way. A private
+channel is the one to use; a page that asks for an encrypted channel is
+refused, and the browser's console says so.
+
+In the browser, pass the transport from the `@howdy/inertia` npm package
+to Inertia. `init` sets this up:
+
+```tsx
+import { createInertiaApp } from '@inertiajs/react'
+import { howdyLive } from '@howdy/inertia'
+
+createInertiaApp({ pages: './Pages', live: howdyLive() })
+```
+
+`howdyLive('/live')` connects to a socket mounted elsewhere.
+It connects on the first live prop, reconnects by itself, and reloads every
+live prop after a dropped connection so nothing is missed.
+
+### Who is here
+
+A `live.presence` channel is a private channel that also knows who is
+listening, as Laravel's presence channels do. A page can show who else
+is looking at an order, and keep the list current:
+
+```gleam
+let channel = live.presence("orders." <> id)
+
+inertia.page("Orders/Show")
+|> inertia.prop("order", order_json(order))
+|> inertia.live("order", on: [live.on(channel, ["OrderUpdated"])])
+|> inertia.computed("viewers", fn() {
+  json.preprocessed_array(live.members(channel))
+})
+|> inertia.live("viewers", on: [live.on(channel, [live.joined, live.left])])
+|> inertia.respond(ctx)
+```
+
+`live.members` lists the `info` of everyone listening, across every
+connected node. Serve the socket with `live.socket_as`, saying who the
+visitor is:
+
+```gleam
+controller.get("/inertia/live", fn(ctx) {
+  let user = ctx.guard
+  let member =
+    live.member(id: user.id, info: json.object([#("name", json.string(user.name))]))
+  live.socket_as(ctx, member, authorize: fn(channel) {
+    can_see(user, live.name(channel))
+  })
+})
+```
+
+The `id` is the same for each of someone's tabs, so they are listed
+once, join when the first tab starts listening and leave when the last
+one stops, by closing the page, visiting another or losing the
+connection. Their `info` goes to everyone else on the channel, so keep it
+to what those people may see. A socket served by `live.socket` refuses
+presence channels, as it does not know who the visitor is.
+
+`live.joined` and `live.left` carry who came or went as `members`, which
+a page can read in Inertia's `live` event, for a notice such as "Ann
+joined".
+
+## Forms and validation
+
+Post forms with Inertia's `useForm` or `<Form>`, which send JSON, read
+them with `howdy/body` and validate with `howdy/validate` as usual.
+`inertia.validate` goes on with a valid input, or sends the browser back
+with the errors, the way Laravel's `back()->withErrors()` does:
+
+```gleam
+controller.post("/users", fn(ctx) {
+  use input <- body.json(ctx, new_user_decoder())
+  use user <- inertia.validate(ctx, validate_user(input))
+  create_user(db, user)
+  inertia.redirect(ctx, to: "/users")
+  |> flash.put(app_flash, flash.Success, "User created")
+})
+```
+
+That is `inertia.back(ctx) |> inertia.with_errors(ctx, errors)` for an
+invalid input, which a handler can also call itself.
+
+The page the browser lands on gets the errors as its `errors` prop, the
+first one for each field, which `useForm` shows as `form.errors.email`.
+Errors for a form posted with `errorBag: "signup"` arrive under
+`errors.signup`. `inertia.with_error(res, ctx, field: "email", message:
+...)` adds one already in words, for errors the validator doesn't know
+about, such as a wrong password.
+
+A form with a file in it is sent as `multipart/form-data` instead. Read
+that one with `form.read_with` and limits that accept the files, as in
+`howdy/form`.
+
+Errors and flash messages travel in cookies signed with the `Flash` passed
+to `inertia.flash`, and are shown once. Errors are in English unless
+`inertia.error_messages` says otherwise:
+
+```gleam
+|> inertia.error_messages(fn(request) {
+  problem.translated(locale.detect_request(request, dict.new(), negotiator))
+})
+```
+
+Flash messages put with `flash.put` reach the page as Inertia flash data.
+Read them with `usePage().flash.messages`, a list of `{ level, text }`.
+
+### Live validation
+
+A form can check each field on the server as it is filled in, before it is
+submitted, with the same validator: Laravel's Precognition. Give `useForm`
+the method and URL, and validate a field when it is left:
+
+```tsx
+const form = useForm('post', '/users', { name: '', email: '' })
+
+<input
+  value={form.data.email}
+  onChange={(e) => form.setData('email', e.target.value)}
+  onBlur={() => form.validate('email')}
+/>
+{form.errors.email && <p>{form.errors.email}</p>}
+```
+
+`inertia.validate` answers these requests on its own. It runs the
+validator, never the rest of the handler, so nothing is saved, and answers
+`204` when the fields are valid or `422` with their errors. Only the
+fields the form asks about are reported, so errors don't appear for fields
+not yet filled in. Names such as `items.*.name` match every item. A route
+the form validates against must use `inertia.validate`; the client says
+so in the console when it doesn't.
+
+The form sends all its data each time, so the decoder sees the same
+input as on submit. An input the decoder rejects, such as text where it
+expects a number, gets a `400` rather than an error for the field, so
+decode loosely and leave the checks to the validator.
+
+## Redirects
+
+- `inertia.redirect(ctx, to: "/users")` redirects within the app.
+- `inertia.back(ctx)` returns to the page the request came from. Only its
+  path is used, so it never leaves the app.
+- `inertia.location(ctx, url)` makes a full page load. Use it for other
+  sites, such as a payment page, and for pages of the app that aren't
+  Inertia pages.
+
+## Error pages
+
+When a visit fails, Inertia shows the response it got in a modal over the
+page, which suits development but not a real app. Name a page component
+to show instead:
+
+```gleam
+let pages =
+  inertia.new(inertia.React, entry: "assets/app.tsx")
+  |> inertia.error_page("Error")
+
+howdy.new()
+|> howdy.middleware(inertia.middleware(pages))
+|> howdy.controller(app_pages())
+|> howdy.not_found(fn(ctx) { controller.status(ctx, 404) })
+```
+
+A `403`, `404`, `429`, `500` or `503` then shows `Pages/Error` with the
+status as its `status` prop, and the response keeps its status code:
+
+```tsx
+// assets/Pages/Error.tsx
+export default function Error({ status }: { status: number }) {
+  return <h1>{status === 404 ? 'Page not found' : 'Something went wrong'}</h1>
+}
+```
+
+A handler that crashes gets the page too, and the crash is logged as
+`middleware.rescue` logs it. `howdy.not_found` brings paths that no route
+matches through the middleware, which they otherwise skip. Requests for
+JSON keep the error as it was, and a handler that sends an Inertia page of
+its own with an error status, such as
+`inertia.render(...) |> controller.with_status(404)`, keeps that page.
+
+## The frontend
+
+`init` sets up the frontend in an existing Gleam project, for React, Vue
+or Svelte:
+
+```sh
+gleam run -m howdy/inertia/init react     # or vue, or svelte
+npm install
+```
+
+It writes `package.json`, `vite.config.js`, a `tsconfig.json`, the entry
+file, a first page and an `Error` page under `assets/`, and adds what Vite builds to
+`.gitignore`. Files that already exist are left alone, and it prints the
+Gleam to add to the app.
+
+The Gleam side only needs to know where Vite builds to and whether its
+dev server is running. The Vite plugin from the `@howdy/inertia` npm
+package takes care of that, next to Inertia's own `@inertiajs/vite`. It
+builds into `priv/static/build` with a manifest, builds the server-side
+renderer into `priv/ssr` as one file that runs without `node_modules`, and
+writes the dev server's address to `priv/hot` while `vite` runs:
+
+```js
+// vite.config.js
+import { defineConfig } from 'vite'
+import howdy from '@howdy/inertia/vite'
+import inertia from '@inertiajs/vite'
+import react from '@vitejs/plugin-react' // or vue() / svelte()
+
+export default defineConfig({
+  plugins: [howdy({ input: 'assets/app.tsx' }), inertia({ ssr: 'assets/app.tsx' }), react()],
+})
+```
+
+`howdy()` takes `hotFile`, `outDir`, `ssrOutDir`, `base` and `port` to
+change those places; change them in the Gleam configuration too, with
+`inertia.hot_file` and `inertia.build`. The entry file boots Inertia, and
+`@inertiajs/vite` finds the pages under `Pages`:
+
+```tsx
+// assets/app.tsx
+import { createInertiaApp } from '@inertiajs/react' // or '@inertiajs/vue3' / '@inertiajs/svelte'
+import { howdyLive } from '@howdy/inertia'
+
+createInertiaApp({ pages: './Pages', live: howdyLive() })
+```
+
+A page is an ordinary component that takes its props:
+
+```tsx
+// assets/Pages/Users/Show.tsx
+export default function Show({ user }: { user: { name: string } }) {
+  return <h1>{user.name}</h1>
+}
+```
+
+In development run `npx vite` next to the app. Pages load from the dev
+server with hot module replacement, and stop doing so when it stops. For
+a release run `npm run build`, which `init` sets to build the assets and
+the renderer. Pages then load the hashed files named in
+the build's manifest, and the manifest's hash becomes the asset version, so
+open tabs reload when you deploy new assets.
+
+## Typed props
+
+Props from `inertia.prop` and the rest take `Json`, and the frontend types
+them by hand. `howdy/inertia/typed` can do both from one declaration
+instead: describe a prop with a [schema](/docs/controllers/schemas), and the
+compiler checks what a controller sends while TypeScript types for the
+pages are written from the same declarations. Use it for some pages, all
+of them, or none; typed and untyped props mix on one page.
+
+Declare each page's props in a module the controllers share:
+
+```gleam
+// src/app/pages/users_show.gleam
+import howdy/inertia/typed
+import howdy/schema
+
+pub fn user() -> typed.Prop(User, typed.Sent) {
+  typed.prop("user", user.schema())
+}
+
+pub fn activity() -> typed.Prop(List(Event), typed.Later) {
+  typed.later("activity", schema.list(event.schema()))
+}
+
+pub fn page() -> typed.Page {
+  typed.page("Users/Show", [typed.declare(user()), typed.declare(activity())])
+}
+```
+
+and send them with the typed versions of the functions above. Modifiers
+such as `merge` take the prop's key as usual:
+
+```gleam
+typed.start(users_show.page())
+|> typed.set(users_show.user(), user)
+|> typed.defer(users_show.activity(), fn() { events.recent(db, user.id) })
+|> inertia.merge("activity")
+|> inertia.respond(ctx)
+```
+
+A `Sent` prop is on the page from the start, sent with `set`, `computed` or
+`always`. A `Later` prop comes after, sent with `defer`, `defer_in` or
+`optional`, so its TypeScript type is optional. The compiler keeps them
+apart: deferring a `Sent` prop is a type error, so the types never promise
+a prop the page does not have yet. A list prop for infinite scroll is
+declared with `typed.paginated`, typed as `{ data: T[] }`, and still needs
+`inertia.scroll`; a page that leaves it out is refused when it responds.
+
+`typed.share` shares a typed prop with every page.
+
+### Writing the types
+
+Write the TypeScript from a module of the app's own:
+
+```gleam
+// src/app/inertia_types.gleam
+import app/pages/users_show
+import howdy/inertia/typed
+
+pub fn main() {
+  typed.write(
+    "assets/types/inertia.d.ts",
+    shared: [typed.declare(auth.current_user())],
+    pages: [users_show.page()],
+  )
+}
+```
+
+```sh
+gleam run -m app/inertia_types             # write the file
+gleam run -m app/inertia_types -- --check  # fail if it is out of date, for CI
+```
+
+While `vite` runs, the Vite plugin can keep the file current: name the
+module as its `types` option, and it runs it when `vite` starts and after
+each change to a `.gleam` file under `src/`, showing compile errors in
+Vite's log.
+
+```js
+howdy({ input: 'assets/app.tsx', types: 'app/inertia_types' })
+```
+
+`gleam run -m howdy/inertia/init react --typed`, or `vue` or `svelte`,
+sets all of this up for a new app: a typed `Home` page, the pages and
+types modules, the first types file, the `types` option, and an
+`npm run typecheck` script with the checker for the framework, `tsc`,
+`vue-tsc` or `svelte-check`.
+
+The file has a `<Name>Props` type for each page, such as
+`UsersShowProps`, the named schemas they use, and `Pages` from each
+component to its props:
+
+```tsx
+import type { UsersShowProps } from '../types/inertia'
+
+export default function Show({ user, activity }: UsersShowProps) {
+  // user is User; activity is Event[] | undefined until it arrives
+}
+```
+
+It also fills in Inertia's `InertiaConfig`, so `usePage().props` knows the
+shared props, `usePage().flash` the `inertia.flash` messages and
+`form.errors` the error messages, in React, Vue and Svelte alike.
+
+## Server-side rendering
+
+With server-side rendering the first visit arrives as finished HTML, so it
+shows before any JavaScript has loaded and search engines see the content.
+The browser then hydrates the page rather than rendering it again. Turn it
+on in the configuration:
+
+```gleam
+inertia.new(inertia.React, entry: "assets/app.tsx")
+|> inertia.ssr
+```
+
+In development there is nothing else to do: while `npx vite` runs, it
+renders the pages itself, and picks up changes to them like the browser
+does.
+
+For a release, build the renderer as well as the assets, and run it next
+to the app:
+
+```sh
+npm run build   # vite build && vite build --ssr
+npm run ssr     # node priv/ssr/app.js
+```
+
+It listens on `http://127.0.0.1:13714`, where `inertia.ssr` expects it.
+Run it somewhere else with `inertia.ssr_url(pages, "http://ssr:13714")`.
+Inertia's later visits are JSON and never touch it.
+
+If the renderer is down, fails on a page or takes more than five seconds,
+the app logs why and sends the page to be rendered in the browser, as it
+would without SSR. Nothing breaks, but the logs show it, at most every ten
+seconds for each page while it keeps failing. A page that
+can only work in the browser, such as one built around a charting library
+that needs the DOM, can skip the renderer with `inertia.without_ssr`:
+
+```gleam
+inertia.page("Reports/Chart")
+|> inertia.prop("series", series_json)
+|> inertia.without_ssr
+|> inertia.respond(ctx)
+```
+
+To watch the renderer, give `howdy/health` the check
+`inertia.ssr_health_check`. It asks the renderer's `/health`, or the Vite
+dev server while it runs. Pages keep working when the renderer is down,
+so put the check on an endpoint of its own for your monitoring rather than
+on the `/up` your load balancer uses:
+
+```gleam
+howdy.new()
+|> howdy.health_check(health.new())
+|> howdy.health_check(
+  health.new()
+  |> health.at("/up/ssr")
+  |> health.check("ssr", inertia.ssr_health_check(pages)),
+)
+```
+
+Code that runs while a component renders must not touch `window` or
+`document`. Move it into `useEffect`, `onMounted` or `onMount`. The
+renderer's error names the component and the browser API involved.
+
+## The document
+
+The default HTML document is a plain HTML5 page with the configured title.
+To change it, such as to add a font or classes on `<body>`, give a layout,
+as you would edit Laravel's `app.blade.php`:
+
+```gleam
+|> inertia.layout(fn(root) {
+  "<!doctype html><html lang=\"en\" class=\"h-full\"><head>"
+  <> "<meta charset=\"utf-8\"><title>" <> root.title <> "</title>"
+  <> root.head
+  <> "</head><body class=\"h-full\">" <> root.app <> "</body></html>"
+})
+```
+
+`root.head` loads the assets and `root.app` holds the page, so include both.
+With server-side rendering `root.head` also holds what the page put in its
+head, its `<title>` among them; the default layout then leaves out its own
+title, and yours should too.
+`root.title` is the configured title as plain text. The default layout
+escapes it, and yours should too if it may contain `<` or `&`.
+
+A page can add to the head of its first visit, for search engines and
+link previews, the way Laravel passes view data to the root template:
+
+```gleam
+inertia.page("Posts/Show")
+|> inertia.prop("post", post_json(post))
+|> inertia.meta("description", post.summary)
+|> inertia.meta("og:title", post.title)
+|> inertia.head("<link rel=\"canonical\" href=\"" <> url <> "\">")
+|> inertia.respond(ctx)
+```
+
+`meta` escapes its values and writes Open Graph names as `property`.
+`head` adds HTML as it is, so escape what a visitor wrote. Both land in
+`root.head`. Later Inertia visits don't change the head; tags that should
+change as the visitor moves around belong in the frontend's `<Head>`.
+
+## Testing
+
+Send requests through the app with `howdy/testing` as for any other route,
+then read the page with `howdy/inertia/testing`, the way Laravel's
+`assertInertia` does. `page` reads the page of a first visit's HTML or of
+an Inertia visit's JSON, and fails the test, saying what came back
+instead, when the response is a redirect or an error:
+
+```gleam
+import howdy/inertia/testing as inertia_testing
+import howdy/testing
+
+pub fn shows_a_user_test() {
+  let page =
+    testing.get("/users/1")
+    |> testing.send(app())
+    |> inertia_testing.page
+
+  assert page.component == "Users/Show"
+  assert inertia_testing.prop(page, "user.name", decode.string) == Ok("Ann")
+  assert inertia_testing.prop(page, "user.roles.0", decode.string) == Ok("admin")
+  assert !inertia_testing.has(page, "stats")
+}
+```
+
+Dots in a prop's path go into objects and numbers into lists. `page.props`
+holds every prop by name, and `page.object` the whole page object, for
+anything else in it.
+
+Deferred props load the way the browser loads them, with a partial reload:
+
+```gleam
+assert inertia_testing.deferred(page) == ["stats"]
+let page =
+  inertia_testing.reload(page, only: inertia_testing.deferred(page))
+  |> testing.send(app)
+  |> inertia_testing.page
+assert inertia_testing.prop(page, "stats.users", decode.int) == Ok(3)
+```
+
+A form post is a visit `from` the page it was posted on, and `follow` makes
+the request the browser makes after the redirect, carrying the error and
+flash cookies:
+
+```gleam
+pub fn rejects_a_blank_name_test() {
+  let app = app()
+  let form =
+    testing.get("/users/new") |> testing.send(app) |> inertia_testing.page
+
+  let res =
+    testing.post("/users", json.object([#("name", json.string(""))]))
+    |> inertia_testing.from(form)
+    |> testing.send(app)
+  let page =
+    inertia_testing.follow(res)
+    |> inertia_testing.from(form)
+    |> testing.send(app)
+    |> inertia_testing.page
+
+  assert page.component == "Users/New"
+  assert inertia_testing.errors(page) == [#("name", "must not be empty")]
+}
+```
+
+`inertia_testing.flash(page)` lists the page's flash messages. `follow`
+carries only the cookies the response set, so add a session cookie of the
+original request again with `testing.cookie`.

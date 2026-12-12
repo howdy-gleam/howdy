@@ -33,7 +33,7 @@ import howdy/content
 import howdy/controller
 import howdy/openapi/endpoint
 import howdy/openapi/internal/annotation
-import howdy/openapi/schema
+import howdy/schema as core
 import howdy/version
 
 /// The document's own details: title, version, servers and security
@@ -225,7 +225,7 @@ fn build(
     None -> spec.version
   }
   let #(paths, components, _) =
-    list.fold(routes, #([], schema.components(), []), fn(acc, entry) {
+    list.fold(routes, #([], core.components(), []), fn(acc, entry) {
       let #(route, mount) = entry
       let #(paths, components, ids) = acc
       case endpoint.render(route, mount, components) {
@@ -263,7 +263,7 @@ fn build(
       let #(path, operations) = entry
       #(path, json.object(list.reverse(operations)))
     })
-  let schemas = schema.component_list(components)
+  let schemas = core.component_list(components)
   let components =
     list.flatten([
       case schemas {

@@ -54,6 +54,7 @@ import howdy/openapi/internal/annotation
 import howdy/openapi/schema.{type Schema}
 import howdy/problem
 import howdy/query
+import howdy/schema as core
 import howdy/service
 
 /// A handler together with the inputs it reads and its documentation.
@@ -67,8 +68,8 @@ pub opaque type Endpoint(guarded) {
 }
 
 type Input {
-  Parameter(location: String, name: String, required: Bool, node: schema.Node)
-  Body(node: schema.Node)
+  Parameter(location: String, name: String, required: Bool, node: core.Node)
+  Body(node: core.Node)
 }
 
 /// A piece of documentation for an endpoint. See `describe`.
@@ -78,7 +79,7 @@ pub opaque type Doc {
   Tag(String)
   OperationId(String)
   Deprecated
-  Reply(status: Int, description: String, body: Option(schema.Node))
+  Reply(status: Int, description: String, body: Option(core.Node))
   Security(String)
 }
 
@@ -189,14 +190,10 @@ pub fn path(
   input: Schema(a),
   next: fn(a) -> Endpoint(guarded),
 ) -> Endpoint(guarded) {
-  use ctx <- step(
-    Parameter("path", name, True, schema.node(input)),
-    input,
-    next,
-  )
+  use ctx <- step(Parameter("path", name, True, core.node(input)), input, next)
   case controller.param(ctx, name) {
     Ok(text) ->
-      schema.from_text(input, [text])
+      core.from_text(input, [text])
       |> result.map_error(fn(errors) {
         "parameter " <> name <> " " <> first_message(errors)
       })
@@ -211,8 +208,8 @@ pub fn query(
   input: Schema(a),
   next: fn(a) -> Endpoint(guarded),
 ) -> Endpoint(guarded) {
-  let required = !schema.is_repeated(input)
-  let parameter = Parameter("query", name, required, schema.node(input))
+  let required = !core.is_repeated(input)
+  let parameter = Parameter("query", name, required, core.node(input))
   use ctx <- step(parameter, input, next)
   use values <- result.try(query_values(ctx, name))
   case values, required {
@@ -227,7 +224,7 @@ pub fn optional_query(
   input: Schema(a),
   next: fn(Option(a)) -> Endpoint(guarded),
 ) -> Endpoint(guarded) {
-  let parameter = Parameter("query", name, False, schema.node(input))
+  let parameter = Parameter("query", name, False, core.node(input))
   use ctx <- optional_step(parameter, next)
   use values <- result.try(query_values(ctx, name))
   case values {
@@ -259,11 +256,11 @@ fn read_query(
   name: String,
   values: List(String),
 ) -> Result(a, String) {
-  case values, schema.is_repeated(input) {
+  case values, core.is_repeated(input) {
     [_, _, ..], False ->
       Error("query parameter " <> name <> " must occur only once")
     _, _ ->
-      schema.from_text(input, values)
+      core.from_text(input, values)
       |> result.map_error(fn(errors) {
         "query parameter " <> name <> " " <> first_message(errors)
       })
@@ -278,7 +275,7 @@ pub fn header(
 ) -> Endpoint(guarded) {
   let name = string.lowercase(name)
   use ctx <- step(
-    Parameter("header", name, True, schema.node(input)),
+    Parameter("header", name, True, core.node(input)),
     input,
     next,
   )
@@ -295,7 +292,7 @@ pub fn optional_header(
   next: fn(Option(a)) -> Endpoint(guarded),
 ) -> Endpoint(guarded) {
   let name = string.lowercase(name)
-  let parameter = Parameter("header", name, False, schema.node(input))
+  let parameter = Parameter("header", name, False, core.node(input))
   use ctx <- optional_step(parameter, next)
   case request.get_header(ctx.request, name) {
     Ok(text) -> read_header(input, name, text) |> result.map(Some)
@@ -308,7 +305,7 @@ fn read_header(
   name: String,
   text: String,
 ) -> Result(a, String) {
-  schema.from_text(input, [text])
+  core.from_text(input, [text])
   |> result.map_error(fn(errors) {
     "header " <> name <> " " <> first_message(errors)
   })
@@ -328,9 +325,9 @@ pub fn body_with_limit(
   limit: Int,
   next: fn(a) -> Endpoint(guarded),
 ) -> Endpoint(guarded) {
-  let rest = fn() { next(schema.placeholder(input)) }
+  let rest = fn() { next(core.placeholder(input)) }
   Endpoint(
-    inputs: fn() { [Body(schema.node(input)), ..rest().inputs()] },
+    inputs: fn() { [Body(core.node(input)), ..rest().inputs()] },
     docs: fn() { rest().docs() },
     handler: fn(ctx) {
       case read_body(ctx, input, limit) {
@@ -375,7 +372,7 @@ fn body_errors(
   let is_object =
     decode.run(data, decode.dict(decode.string, decode.dynamic))
     |> result.is_ok
-  case is_object || !schema.is_object(input) {
+  case is_object || !core.is_object(input) {
     True ->
       list.map(errors, fn(error) {
         let field = case error.path {
@@ -399,7 +396,7 @@ fn step(
   next: fn(a) -> Endpoint(guarded),
   read: fn(GuardedContext(guarded)) -> Result(a, String),
 ) -> Endpoint(guarded) {
-  let rest = fn() { next(schema.placeholder(value_schema)) }
+  let rest = fn() { next(core.placeholder(value_schema)) }
   Endpoint(
     inputs: fn() { [input, ..rest().inputs()] },
     docs: fn() { rest().docs() },
@@ -470,7 +467,7 @@ pub fn deprecated() -> Doc {
 /// A response with a JSON body described by `body`. Pass the same schema to
 /// `schema.to_json` when building the response, so they cannot disagree.
 pub fn response(status: Int, description: String, body: Schema(a)) -> Doc {
-  Reply(status:, description:, body: Some(schema.node(body)))
+  Reply(status:, description:, body: Some(core.node(body)))
 }
 
 /// A response without a body, such as `204`.
@@ -482,7 +479,7 @@ pub fn empty_response(status: Int, description: String) -> Doc {
 /// `service.error_response` sends. Endpoints with inputs document their
 /// `400`, and those with a body their `422`, without being told.
 pub fn error(status: Int, description: String) -> Doc {
-  Reply(status:, description:, body: Some(schema.node(error_schema())))
+  Reply(status:, description:, body: Some(core.node(error_schema())))
 }
 
 /// Require a security scheme declared on the document, such as one added
@@ -597,7 +594,7 @@ pub type Rendered {
     method: String,
     operation_id: String,
     operation: Json,
-    components: schema.Components,
+    components: core.Components,
   )
 }
 
@@ -628,7 +625,7 @@ pub fn unversioned() -> Mount {
 pub fn render(
   route: Route,
   mount: Mount,
-  components: schema.Components,
+  components: core.Components,
 ) -> Result(Rendered, Nil) {
   use found <- result.map(controller.annotation(route, annotation_key))
   let operation: Operation = annotation.unwrap(found, annotation_key)
@@ -672,7 +669,7 @@ fn inputs(
 ) -> List(Input) {
   let inputs = case mount.header {
     Some(#(name, version, required)) -> {
-      let node = schema.node(schema.enum([Nil], fn(_) { version }))
+      let node = core.node(schema.enum([Nil], fn(_) { version }))
       [Parameter("header", name, required, node), ..declared]
     }
     None -> declared
@@ -704,7 +701,7 @@ fn inputs(
     captured
     |> list.filter(fn(name) { !list.contains(read, name) })
     |> list.map(fn(name) {
-      Parameter("path", name, True, schema.node(schema.string()))
+      Parameter("path", name, True, core.node(schema.string()))
     })
   list.append(inputs, unread)
 }
@@ -712,14 +709,14 @@ fn inputs(
 /// The `parameters` array: every input but the body, in order.
 fn parameters(
   inputs: List(Input),
-  components: schema.Components,
-) -> #(List(Json), schema.Components) {
+  components: core.Components,
+) -> #(List(Json), core.Components) {
   let #(parameters, components) =
     list.fold(inputs, #([], components), fn(acc, input) {
       let #(rendered, components) = acc
       case input {
         Parameter(location:, name:, required:, node:) -> {
-          let #(node, components) = schema.render(node, components)
+          let #(node, components) = render_node(node, components)
           let parameter =
             json.object([
               #("name", json.string(name)),
@@ -735,7 +732,7 @@ fn parameters(
   #(list.reverse(parameters), components)
 }
 
-fn body_of(inputs: List(Input)) -> Result(schema.Node, Nil) {
+fn body_of(inputs: List(Input)) -> Result(core.Node, Nil) {
   list.find_map(inputs, fn(input) {
     case input {
       Body(node:) -> Ok(node)
@@ -747,11 +744,11 @@ fn body_of(inputs: List(Input)) -> Result(schema.Node, Nil) {
 /// The `requestBody` field, for an endpoint that reads one.
 fn request_body(
   inputs: List(Input),
-  components: schema.Components,
-) -> #(List(#(String, Json)), schema.Components) {
+  components: core.Components,
+) -> #(List(#(String, Json)), core.Components) {
   case body_of(inputs) {
     Ok(node) -> {
-      let #(node, components) = schema.render(node, components)
+      let #(node, components) = render_node(node, components)
       #(
         [
           #(
@@ -776,8 +773,8 @@ fn responses(
   docs: List(Doc),
   inputs: List(Input),
   media_type: String,
-  components: schema.Components,
-) -> #(List(#(String, Json)), schema.Components) {
+  components: core.Components,
+) -> #(List(#(String, Json)), core.Components) {
   let replies =
     list.filter_map(docs, fn(doc) {
       case doc {
@@ -813,7 +810,7 @@ fn responses(
         Reply(status:, description:, body:) -> {
           let #(content, components) = case body {
             Some(node) -> {
-              let #(node, components) = schema.render(node, components)
+              let #(node, components) = render_node(node, components)
               #([#("content", content_of(node, media_type))], components)
             }
             None -> #([], components)
@@ -968,4 +965,17 @@ fn fixed_segments(segments: List(String)) -> List(String) {
   list.filter(segments, fn(segment) {
     !string.starts_with(segment, ":") && !string.starts_with(segment, "*")
   })
+}
+
+/// Render a description into the document, referring to named schemas
+/// under `components/schemas`.
+fn render_node(
+  node: core.Node,
+  components: core.Components,
+) -> #(Json, core.Components) {
+  case core.render(node, components, references: "#/components/schemas/") {
+    Ok(rendered) -> rendered
+    Error(core.NameClash(name:)) ->
+      panic as { "howdy/openapi: two different schemas are named " <> name }
+  }
 }

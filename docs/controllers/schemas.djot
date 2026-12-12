@@ -1,0 +1,129 @@
+# Schemas
+
+A schema from `howdy/schema` describes a JSON value once. From that one
+description you get the decoder that reads it, the encoder that writes it,
+and descriptions other tools build on: JSON Schema, and TypeScript types
+for a frontend. Because they all come from one definition, they cannot
+drift apart.
+
+Schemas are optional. Decoders from `gleam/dynamic/decode` and JSON from
+`gleam/json` work everywhere a schema does; reach for a schema when you
+want more than one of these from the same value.
+
+## Describing a value
+
+Objects are built the way `gleam/dynamic/decode` decoders are, with one
+more argument per field: a function that reads the field back out of the
+value. That function is what lets the same schema encode.
+
+```gleam
+import howdy/schema.{type Schema}
+
+pub type User {
+  User(id: Int, name: String, role: Role, nickname: Option(String))
+}
+
+pub fn user() -> Schema(User) {
+  {
+    use id <- schema.field("id", schema.int(), fn(user: User) { user.id })
+    use name <- schema.field(
+      "name",
+      schema.string() |> schema.not_empty |> schema.max_length(50),
+      fn(user: User) { user.name },
+    )
+    use role <- schema.field("role", role(), fn(user: User) { user.role })
+    use nickname <- schema.optional_field("nickname", schema.string(), fn(
+      user: User,
+    ) {
+      user.nickname
+    })
+    schema.success(User(id:, name:, role:, nickname:))
+  }
+  |> schema.named("User")
+}
+
+fn role() -> Schema(Role) {
+  schema.enum([Admin, Member], fn(role) {
+    case role {
+      Admin -> "admin"
+      Member -> "member"
+    }
+  })
+}
+```
+
+Keep the chain to `field` calls and a final `success`. To describe an
+object, the fields after each one are found by calling the rest of the
+chain with a placeholder value, so code that branches on a field's value
+only has its placeholder branch described.
+
+Constraints such as `max_length` and `not_empty` are checked while
+decoding. `rule` runs any `howdy/validate` rule too, though descriptions
+cannot show what it checks.
+
+## Reading and writing
+
+```gleam
+controller.post("/users", fn(ctx) {
+  use input <- body.json(ctx, schema.decoder(user()))
+  // ...
+  controller.json(ctx, schema.to_json(saved, user()))
+})
+```
+
+`schema.decoder` is an ordinary `Decoder`, so it works with `body.json`,
+`json.parse` and `decode.at`. `schema.from_text` reads a value from text
+instead, such as a query parameter, with `"42"` read as a number by
+`schema.int()`.
+
+## TypeScript types
+
+`howdy/schema/typescript` writes TypeScript types for the JSON a schema
+describes:
+
+```gleam
+import howdy/schema/typescript
+
+let assert Ok(types) =
+  typescript.new()
+  |> typescript.declare("User", schema.node(user()))
+simplifile.write("assets/types/user.ts", typescript.to_string(types))
+```
+
+```ts
+export type User = {
+  id: number
+  name: string
+  role: "admin" | "member"
+  nickname?: string
+}
+```
+
+- A schema given a name with `schema.named` becomes a type of that name,
+  declared once, before the types that use it, and referred to by name.
+- Integers and floats are `number`, a `nullable` value is `T | null`, an
+  `enum` is a union of its names, a `dict` is `Record<string, T>`, and
+  `one_of` is a union of its variants.
+- An `optional_field` is optional, `nickname?: string`, since a missing
+  value is left out when encoding.
+- `schema.description` and `schema.deprecated` become doc comments, which
+  editors show on hover.
+- `typescript.type_of` gives just the type, such as `User[]`, for
+  building declarations of your own.
+
+Two different types with the same name are a `NameClash` error.
+
+## JSON Schema
+
+`schema.render` turns a schema's description, `schema.node`, into JSON
+Schema. Named schemas are collected as components and referred to with
+`$ref`, under the prefix you give:
+
+```gleam
+let assert Ok(#(json, components)) =
+  schema.render(schema.node(user()), schema.components(), references: "#/$defs/")
+```
+
+howdy_openapi builds its documents this way. Its `howdy/openapi/schema` is
+this module under the name it has always had there, so schemas built with
+either work with both.
